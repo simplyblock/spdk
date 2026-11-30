@@ -2116,7 +2116,13 @@ bdev_nvme_destruct(void *ctx)
 
 		assert(nvme_ns->id > 0);
 
-		if (nvme_ctrlr_get_ns(nvme_ns->ctrlr, nvme_ns->id) == NULL) {
+		/* Free this nvme_ns if it was already depopulated, i.e. it is no
+		 * longer in the controller's tree. Compare the object, not the id:
+		 * another nvme_ns with the same id may be in the tree, and then
+		 * this one would never be freed and its controller reference never
+		 * released.
+		 */
+		if (nvme_ctrlr_get_ns(nvme_ns->ctrlr, nvme_ns->id) != nvme_ns) {
 			pthread_mutex_unlock(&nvme_ns->ctrlr->mutex);
 
 			nvme_ctrlr_put_ref(nvme_ns->ctrlr);
@@ -5262,6 +5268,17 @@ nvme_bdev_add_ns(struct nvme_bdev *nbdev, struct nvme_ns *nvme_ns)
 
 	pthread_mutex_lock(&nbdev->mutex);
 
+	/* The last nvme_ns of this nvme_bdev was depopulated and the bdev is
+	 * being unregistered (bdev_nvme_destruct() has not run yet). Do not add
+	 * a path to a bdev that is going away.
+	 */
+	if (nbdev->ref == 0) {
+		pthread_mutex_unlock(&nbdev->mutex);
+		SPDK_NOTICELOG("Namespace not added to %s, the bdev is being unregistered.\n",
+			       nbdev->disk.name);
+		return -ENODEV;
+	}
+
 	tmp_ns = TAILQ_FIRST(&nbdev->nvme_ns_list);
 	assert(tmp_ns != NULL);
 
@@ -5940,6 +5957,24 @@ aer_cb(void *arg, const struct spdk_nvme_cpl *cpl)
 	event.raw = cpl->cdw0;
 	if ((event.bits.async_event_type == SPDK_NVME_ASYNC_EVENT_TYPE_NOTICE) &&
 	    (event.bits.async_event_info == SPDK_NVME_ASYNC_EVENT_NS_ATTR_CHANGED)) {
+		/* A controller that is being deleted has already depopulated its
+		 * namespaces. The NVMe driver can still deliver a namespace-changed
+		 * event that it received before the delete, e.g. after the reconnect
+		 * that ended in the delete failed. Populating now would add a new
+		 * nvme_ns to the nvme_bdev that is being unregistered, and neither
+		 * nvme_ns would release its controller reference, so the delete
+		 * would never complete. The ANA change below is skipped by
+		 * nvme_ctrlr_read_ana_log_page() in the same case.
+		 */
+		pthread_mutex_lock(&nvme_ctrlr->mutex);
+		if (nvme_ctrlr->destruct) {
+			pthread_mutex_unlock(&nvme_ctrlr->mutex);
+			NVME_CTRLR_NOTICELOG(nvme_ctrlr,
+					     "namespace-changed event ignored, the controller is being deleted\n");
+			return;
+		}
+		pthread_mutex_unlock(&nvme_ctrlr->mutex);
+
 		nvme_ctrlr_populate_namespaces(nvme_ctrlr, NULL);
 	} else if ((event.bits.async_event_type == SPDK_NVME_ASYNC_EVENT_TYPE_NOTICE) &&
 		   (event.bits.async_event_info == SPDK_NVME_ASYNC_EVENT_ANA_CHANGE)) {

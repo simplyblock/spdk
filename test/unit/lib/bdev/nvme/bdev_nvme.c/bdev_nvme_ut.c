@@ -1344,10 +1344,20 @@ spdk_bdev_register(struct spdk_bdev *bdev)
 	return g_ut_register_bdev_status;
 }
 
+/* If set, spdk_bdev_unregister() only records the bdev, as the bdev layer does
+ * while a descriptor is still open; the test calls the destruct itself. */
+static bool g_ut_defer_bdev_unregister;
+static struct spdk_bdev *g_ut_deferred_unregister_bdev;
+
 void
 spdk_bdev_unregister(struct spdk_bdev *bdev, spdk_bdev_unregister_cb cb_fn, void *cb_arg)
 {
 	int rc;
+
+	if (g_ut_defer_bdev_unregister) {
+		g_ut_deferred_unregister_bdev = bdev;
+		return;
+	}
 
 	rc = bdev->fn_table->destruct(bdev->ctxt);
 
@@ -1845,6 +1855,211 @@ test_destruct_stall_reports_blockers(void)
 	poll_threads();
 	spdk_delay_us(1000);
 	poll_threads();
+	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+}
+
+static void attach_ctrlr_done(void *cb_ctx, size_t bdev_count, int rc);
+
+static uint32_t
+ut_count_io_paths(struct nvme_bdev_channel *nbdev_ch)
+{
+	struct nvme_io_path *io_path;
+	uint32_t n = 0;
+
+	STAILQ_FOREACH(io_path, &nbdev_ch->io_path_list, stailq) {
+		n++;
+	}
+	return n;
+}
+
+/* Attach a controller with one shareable namespace (like a remote JM), then
+ * delete it while the bdev stays alive, as when a journal client still holds
+ * its descriptor. */
+static void
+ut_attach_and_delete_keep_bdev(struct spdk_nvme_transport_id *trid,
+			       struct spdk_nvme_ctrlr **_ctrlr, struct nvme_ctrlr **_nvme_ctrlr,
+			       struct nvme_ns **_nvme_ns, struct nvme_bdev **_nbdev,
+			       struct spdk_io_channel **_ch)
+{
+	struct spdk_nvme_ctrlr_opts opts = {.hostnqn = UT_HOSTNQN};
+	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {0};
+	const int STRING_SIZE = 32;
+	const char *attached_names[STRING_SIZE];
+	struct spdk_nvme_ctrlr *ctrlr;
+	struct nvme_ctrlr *nvme_ctrlr;
+	struct nvme_ns *nvme_ns;
+	struct nvme_bdev *nbdev;
+	int rc;
+
+	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
+	bdev_opts.multipath = false;
+	memset(attached_names, 0, sizeof(char *) * STRING_SIZE);
+
+	ctrlr = ut_attach_ctrlr(trid, 1, false, true);
+	SPDK_CU_ASSERT_FATAL(ctrlr != NULL);
+
+	g_ut_attach_ctrlr_status = 0;
+	g_ut_attach_bdev_count = 1;
+
+	rc = spdk_bdev_nvme_create(trid, "nvme0", attached_names, STRING_SIZE,
+				   attach_ctrlr_done, NULL, &opts, &bdev_opts);
+	CU_ASSERT(rc == 0);
+
+	spdk_delay_us(1000);
+	poll_threads();
+	spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
+	poll_threads();
+
+	nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
+	SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
+	nvme_ns = nvme_ctrlr_get_ns(nvme_ctrlr, 1);
+	SPDK_CU_ASSERT_FATAL(nvme_ns != NULL);
+	nbdev = nvme_ns->bdev;
+	SPDK_CU_ASSERT_FATAL(nbdev != NULL);
+
+	if (_ch != NULL) {
+		*_ch = spdk_get_io_channel(nbdev);
+		SPDK_CU_ASSERT_FATAL(*_ch != NULL);
+		CU_ASSERT(ut_count_io_paths(spdk_io_channel_get_ctx(*_ch)) == 1);
+	}
+
+	g_ut_defer_bdev_unregister = true;
+	g_ut_deferred_unregister_bdev = NULL;
+
+	rc = bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL);
+	CU_ASSERT(rc == 0);
+	poll_threads();
+
+	/* the namespace is depopulated and the bdev is being unregistered */
+	CU_ASSERT(nvme_ctrlr->destruct == true);
+	CU_ASSERT(g_ut_deferred_unregister_bdev == &nbdev->disk);
+	CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) == NULL);
+	CU_ASSERT(nbdev->ref == 0);
+	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == nvme_ctrlr);
+
+	g_ut_defer_bdev_unregister = false;
+	g_ut_deferred_unregister_bdev = NULL;
+
+	*_ctrlr = ctrlr;
+	*_nvme_ctrlr = nvme_ctrlr;
+	*_nvme_ns = nvme_ns;
+	*_nbdev = nbdev;
+}
+
+/* bf36 (2026-11-25): a node was shut down gracefully and its JM target sent a
+ * namespace-changed AEN. Its follow-up commands failed when the connection
+ * dropped, the reconnect failed, and the controller was deleted at the
+ * controller-loss timeout. Only then did the driver deliver the event: aer_cb()
+ * populated the namespace again into the nvme_bdev that was being unregistered
+ * (a second io_path to the same controller in the journal client's channel).
+ * bdev_nvme_destruct() then released neither nvme_ns, so the controller stayed
+ * "deleting" for hours and no attach under its name was possible. */
+static void
+test_ns_changed_event_after_delete(void)
+{
+	struct spdk_nvme_transport_id trid = {};
+	struct spdk_nvme_ctrlr *ctrlr;
+	struct nvme_ctrlr *nvme_ctrlr;
+	struct nvme_ns *nvme_ns;
+	struct nvme_bdev *nbdev;
+	struct spdk_io_channel *ch;
+	struct nvme_bdev_channel *nbdev_ch;
+	union spdk_nvme_async_event_completion event = {};
+	struct spdk_nvme_cpl cpl = {};
+
+	ut_init_trid(&trid);
+	set_thread(0);
+
+	ut_attach_and_delete_keep_bdev(&trid, &ctrlr, &nvme_ctrlr, &nvme_ns, &nbdev, &ch);
+	nbdev_ch = spdk_io_channel_get_ctx(ch);
+
+	/* the driver still lists the namespace as active */
+	CU_ASSERT(ctrlr->ns[0].is_active == true);
+
+	/* the namespace-changed event is delivered after the delete started */
+	event.bits.async_event_type = SPDK_NVME_ASYNC_EVENT_TYPE_NOTICE;
+	event.bits.async_event_info = SPDK_NVME_ASYNC_EVENT_NS_ATTR_CHANGED;
+	cpl.cdw0 = event.raw;
+
+	aer_cb(nvme_ctrlr, &cpl);
+	poll_threads();
+
+	/* no namespace was populated and no io_path was added */
+	CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) == NULL);
+	CU_ASSERT(ut_count_io_paths(nbdev_ch) == 1);
+	CU_ASSERT(TAILQ_FIRST(&nbdev->nvme_ns_list) == nvme_ns);
+	CU_ASSERT(TAILQ_NEXT(nvme_ns, tailq) == NULL);
+	CU_ASSERT(nbdev->ref == 0);
+
+	/* a populate that reaches the bdev being unregistered anyway does not add
+	 * a path to it, and the new nvme_ns is dropped again */
+	nvme_ctrlr_populate_namespaces(nvme_ctrlr, NULL);
+	poll_threads();
+
+	CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) == NULL);
+	CU_ASSERT(ut_count_io_paths(nbdev_ch) == 1);
+	CU_ASSERT(TAILQ_NEXT(nvme_ns, tailq) == NULL);
+	CU_ASSERT(nbdev->ref == 0);
+
+	/* the journal client closes; the bdev layer destructs the bdev */
+	spdk_put_io_channel(ch);
+	poll_threads();
+
+	g_ut_registered_bdev = NULL;
+	bdev_nvme_destruct(&nbdev->disk);
+
+	poll_threads();
+	spdk_delay_us(1000);
+	poll_threads();
+
+	/* the delete completed */
+	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+}
+
+/* bdev_nvme_destruct() frees an nvme_ns that was already depopulated even if
+ * another nvme_ns with the same id is in the controller's tree, and releases
+ * its controller reference. */
+static void
+test_destruct_frees_replaced_ns(void)
+{
+	struct spdk_nvme_transport_id trid = {};
+	struct spdk_nvme_ctrlr *ctrlr;
+	struct nvme_ctrlr *nvme_ctrlr;
+	struct nvme_ns *nvme_ns, *new_ns;
+	struct nvme_bdev *nbdev;
+	int ref;
+
+	ut_init_trid(&trid);
+	set_thread(0);
+
+	ut_attach_and_delete_keep_bdev(&trid, &ctrlr, &nvme_ctrlr, &nvme_ns, &nbdev, NULL);
+
+	/* another nvme_ns with the same id is in the tree, holding its reference */
+	new_ns = nvme_ns_alloc();
+	SPDK_CU_ASSERT_FATAL(new_ns != NULL);
+	new_ns->id = 1;
+	new_ns->ctrlr = nvme_ctrlr;
+	RB_INSERT(nvme_ns_tree, &nvme_ctrlr->namespaces, new_ns);
+	nvme_ctrlr_get_ref(nvme_ctrlr);
+
+	ref = nvme_ctrlr->ref;
+
+	g_ut_registered_bdev = NULL;
+	bdev_nvme_destruct(&nbdev->disk);
+	poll_threads();
+
+	/* the depopulated nvme_ns was freed and released its reference */
+	CU_ASSERT(nvme_ctrlr->ref == ref - 1);
+	CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) == new_ns);
+	CU_ASSERT(new_ns->bdev == NULL);
+
+	/* the other one goes as a depopulate would; then the delete completes */
+	nvme_ctrlr_depopulate_namespace(nvme_ctrlr, new_ns);
+
+	poll_threads();
+	spdk_delay_us(1000);
+	poll_threads();
+
 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
 }
 
@@ -8453,6 +8668,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_race_between_reset_and_destruct_ctrlr);
 	CU_ADD_TEST(suite, test_destruct_abort_inflight_io);
 	CU_ADD_TEST(suite, test_destruct_stall_reports_blockers);
+	CU_ADD_TEST(suite, test_ns_changed_event_after_delete);
+	CU_ADD_TEST(suite, test_destruct_frees_replaced_ns);
 	CU_ADD_TEST(suite, test_failover_ctrlr);
 	CU_ADD_TEST(suite, test_race_between_failover_and_add_secondary_trid);
 	CU_ADD_TEST(suite, test_pending_reset);
