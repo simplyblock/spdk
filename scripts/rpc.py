@@ -2413,6 +2413,57 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
     p.add_argument('-b', '--blobid', help='blob id page for registered lvol', type=int)    
     p.add_argument('-p','--priority-class', help='integer I/O priority class for this lvol in the range [0, 15], default 0', type=int, default=0, required=False)
     p.set_defaults(func=bdev_lvol_register)
+
+    def bdev_lvol_resv_create(args):
+        print_json(rpc.lvol.bdev_lvol_resv_create(args.client, lvs_name=args.lvs_name))
+
+    p = subparsers.add_parser('bdev_lvol_resv_create',
+                              help='Create the reservation lvol of an lvol store (on its leader)')
+    p.add_argument('lvs_name', help='lvol store name')
+    p.set_defaults(func=bdev_lvol_resv_create)
+
+    def bdev_lvol_resv_register(args):
+        print_json(rpc.lvol.bdev_lvol_resv_register(args.client, lvs_name=args.lvs_name,
+                                                    uuid=args.uuid, blob_id=args.blob_id))
+
+    p = subparsers.add_parser('bdev_lvol_resv_register',
+                              help='Open the reservation lvol on a node that is not the leader')
+    p.add_argument('lvs_name', help='lvol store name')
+    p.add_argument('uuid', help='reservation lvol uuid')
+    p.add_argument('blob_id', help='reservation lvol blob id', type=int)
+    p.set_defaults(func=bdev_lvol_resv_register)
+
+    def bdev_lvol_resv_activate(args):
+        print_json(rpc.lvol.bdev_lvol_resv_activate(args.client, lvs_name=args.lvs_name))
+
+    p = subparsers.add_parser('bdev_lvol_resv_activate',
+                              help='Write the reservation state into the reservation lvol (on the leader)')
+    p.add_argument('lvs_name', help='lvol store name')
+    p.set_defaults(func=bdev_lvol_resv_activate)
+
+    def bdev_lvol_resv_start_poller(args):
+        print_json(rpc.lvol.bdev_lvol_resv_start_poller(args.client, lvs_name=args.lvs_name))
+
+    p = subparsers.add_parser('bdev_lvol_resv_start_poller',
+                              help='Load and poll the reservation lvol (on a node that is not the leader)')
+    p.add_argument('lvs_name', help='lvol store name')
+    p.set_defaults(func=bdev_lvol_resv_start_poller)
+
+    def bdev_lvol_resv_get_status(args):
+        print_json(rpc.lvol.bdev_lvol_resv_get_status(args.client, lvs_name=args.lvs_name))
+
+    p = subparsers.add_parser('bdev_lvol_resv_get_status',
+                              help='Show the reservation lvol of one or every lvol store')
+    p.add_argument('-l', '--lvs-name', help='lvol store name')
+    p.set_defaults(func=bdev_lvol_resv_get_status)
+
+    def bdev_lvol_resv_get_slot(args):
+        print_json(rpc.lvol.bdev_lvol_resv_get_slot(args.client, lvol_name=args.lvol_name))
+
+    p = subparsers.add_parser('bdev_lvol_resv_get_slot',
+                              help="Show an lvol's reservation slot as it is on storage")
+    p.add_argument('lvol_name', help='lvol bdev name')
+    p.set_defaults(func=bdev_lvol_resv_get_slot)
     
     def bdev_lvs_dump(args):
         print_json(rpc.lvol.bdev_lvs_dump(args.client,

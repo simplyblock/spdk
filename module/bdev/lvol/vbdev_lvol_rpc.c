@@ -9,10 +9,13 @@
 #include "spdk/bdev.h"
 #include "spdk/util.h"
 #include "vbdev_lvol.h"
+#include "vbdev_lvol_resv_lvol.h"
 #include "spdk/string.h"
 #include "spdk/log.h"
 #include "spdk/json.h"
 #include "spdk/blob.h"
+#include "spdk/endian.h"
+#include "spdk/uuid.h"
 #include "spdk_internal/iobuf_chain.h"
 
 SPDK_LOG_REGISTER_COMPONENT(lvol_rpc)
@@ -5309,3 +5312,349 @@ cleanup:
 }
 
 SPDK_RPC_REGISTER("bdev_lvol_remove_from_group", rpc_vbdev_lvol_remove_from_group, SPDK_RPC_RUNTIME)
+
+/*
+ * The reservation lvol of an lvolstore (vbdev_lvol_resv_lvol.h). On an existing or a
+ * new cluster: bdev_lvol_resv_create on the leader, then bdev_lvol_resv_register on
+ * every other node. Called again, both answer -EEXIST with the lvol they have.
+ */
+struct rpc_bdev_lvol_resv {
+	char *lvs_name;
+	char *uuid;
+	uint64_t blob_id;
+};
+
+struct rpc_bdev_lvol_resv_ctx {
+	struct spdk_jsonrpc_request *request;
+	struct spdk_lvol_store *lvs;
+	struct rpc_bdev_lvol_resv req;
+};
+
+static void
+free_rpc_bdev_lvol_resv_ctx(struct rpc_bdev_lvol_resv_ctx *ctx)
+{
+	free(ctx->req.lvs_name);
+	free(ctx->req.uuid);
+	free(ctx);
+}
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_resv_create_decoders[] = {
+	{"lvs_name", offsetof(struct rpc_bdev_lvol_resv, lvs_name), spdk_json_decode_string},
+};
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_resv_register_decoders[] = {
+	{"lvs_name", offsetof(struct rpc_bdev_lvol_resv, lvs_name), spdk_json_decode_string},
+	{"uuid", offsetof(struct rpc_bdev_lvol_resv, uuid), spdk_json_decode_string},
+	{"blob_id", offsetof(struct rpc_bdev_lvol_resv, blob_id), spdk_json_decode_uint64},
+};
+
+static void
+rpc_bdev_lvol_resv_done(void *cb_arg, struct spdk_lvol *lvol, int rc)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx = cb_arg;
+	struct spdk_json_write_ctx *w;
+
+	if (rc == -EEXIST && lvol != NULL) {
+		spdk_jsonrpc_send_error_response_fmt(ctx->request, -EEXIST,
+						     "reservation lvol already exists: uuid %s blob_id %" PRIu64,
+						     lvol->uuid_str, lvol->blob_id);
+	} else if (rc != 0) {
+		spdk_jsonrpc_send_error_response(ctx->request, rc, spdk_strerror(-rc));
+	} else {
+		w = spdk_jsonrpc_begin_result(ctx->request);
+		spdk_json_write_object_begin(w);
+		spdk_json_write_named_string(w, "name", lvol->unique_id);
+		spdk_json_write_named_string(w, "uuid", lvol->uuid_str);
+		spdk_json_write_named_uint64(w, "blob_id", lvol->blob_id);
+		spdk_json_write_named_uint32(w, "map_id", lvol->map_id);
+		spdk_json_write_object_end(w);
+		spdk_jsonrpc_end_result(ctx->request, w);
+	}
+	free_rpc_bdev_lvol_resv_ctx(ctx);
+}
+
+static struct rpc_bdev_lvol_resv_ctx *
+rpc_bdev_lvol_resv_decode(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params,
+			  const struct spdk_json_object_decoder *decoders, size_t num_decoders)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx;
+	int rc;
+
+	ctx = calloc(1, sizeof(*ctx));
+	if (ctx == NULL) {
+		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
+		return NULL;
+	}
+	ctx->request = request;
+	if (spdk_json_decode_object(params, decoders, num_decoders, &ctx->req)) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+						 "spdk_json_decode_object failed");
+		free_rpc_bdev_lvol_resv_ctx(ctx);
+		return NULL;
+	}
+	rc = vbdev_get_lvol_store_by_uuid_xor_name(NULL, ctx->req.lvs_name, &ctx->lvs);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+		free_rpc_bdev_lvol_resv_ctx(ctx);
+		return NULL;
+	}
+	return ctx;
+}
+
+static void
+rpc_bdev_lvol_resv_create(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx;
+
+	ctx = rpc_bdev_lvol_resv_decode(request, params, rpc_bdev_lvol_resv_create_decoders,
+					SPDK_COUNTOF(rpc_bdev_lvol_resv_create_decoders));
+	if (ctx != NULL) {
+		vbdev_lvol_resv_lvol_create(ctx->lvs, rpc_bdev_lvol_resv_done, ctx);
+	}
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_create", rpc_bdev_lvol_resv_create, SPDK_RPC_RUNTIME)
+
+static void
+rpc_bdev_lvol_resv_register_updated(void *cb_arg, int lvolerrno)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx = cb_arg;
+
+	if (lvolerrno != 0) {
+		rpc_bdev_lvol_resv_done(ctx, NULL, lvolerrno);
+		return;
+	}
+	vbdev_lvol_resv_lvol_register(ctx->lvs, ctx->req.uuid, ctx->req.blob_id,
+				      rpc_bdev_lvol_resv_done, ctx);
+}
+
+static void
+rpc_bdev_lvol_resv_register(struct spdk_jsonrpc_request *request,
+			    const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx;
+	struct spdk_lvol *lvol;
+
+	ctx = rpc_bdev_lvol_resv_decode(request, params, rpc_bdev_lvol_resv_register_decoders,
+					SPDK_COUNTOF(rpc_bdev_lvol_resv_register_decoders));
+	if (ctx == NULL) {
+		return;
+	}
+	lvol = vbdev_lvol_resv_lvol_get(ctx->lvs);
+	if (lvol != NULL) {
+		rpc_bdev_lvol_resv_done(ctx, lvol, -EEXIST);
+	} else if (ctx->lvs->leader) {
+		vbdev_lvol_resv_lvol_register(ctx->lvs, ctx->req.uuid, ctx->req.blob_id,
+					      rpc_bdev_lvol_resv_done, ctx);
+	} else if (ctx->lvs->update_in_progress) {
+		rpc_bdev_lvol_resv_done(ctx, NULL, -EBUSY);
+	} else {
+		/* As bdev_lvol_register: learn the blob the leader created first */
+		spdk_lvs_update_live(ctx->lvs, ctx->req.blob_id, rpc_bdev_lvol_resv_register_updated, ctx);
+	}
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_register", rpc_bdev_lvol_resv_register, SPDK_RPC_RUNTIME)
+
+/*
+ * bdev_lvol_resv_activate on the leader, then bdev_lvol_resv_start_poller on every
+ * other node. Called again, both answer -EEXIST.
+ */
+static void
+rpc_bdev_lvol_resv_step_done(void *cb_arg, int rc)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx = cb_arg;
+
+	if (rc == -EEXIST) {
+		spdk_jsonrpc_send_error_response(ctx->request, -EEXIST, "already done");
+	} else if (rc == -EAGAIN) {
+		spdk_jsonrpc_send_error_response(ctx->request, -EAGAIN,
+						 "the reservation lvol is not active yet: activate it on the leader");
+	} else if (rc != 0) {
+		spdk_jsonrpc_send_error_response(ctx->request, rc, spdk_strerror(-rc));
+	} else {
+		spdk_jsonrpc_send_bool_response(ctx->request, true);
+	}
+	free_rpc_bdev_lvol_resv_ctx(ctx);
+}
+
+static void
+rpc_bdev_lvol_resv_activate(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx;
+
+	ctx = rpc_bdev_lvol_resv_decode(request, params, rpc_bdev_lvol_resv_create_decoders,
+					SPDK_COUNTOF(rpc_bdev_lvol_resv_create_decoders));
+	if (ctx != NULL) {
+		vbdev_lvol_resv_lvol_activate(ctx->lvs, rpc_bdev_lvol_resv_step_done, ctx);
+	}
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_activate", rpc_bdev_lvol_resv_activate, SPDK_RPC_RUNTIME)
+
+static void
+rpc_bdev_lvol_resv_start_poller(struct spdk_jsonrpc_request *request,
+				const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_ctx *ctx;
+
+	ctx = rpc_bdev_lvol_resv_decode(request, params, rpc_bdev_lvol_resv_create_decoders,
+					SPDK_COUNTOF(rpc_bdev_lvol_resv_create_decoders));
+	if (ctx != NULL) {
+		vbdev_lvol_resv_lvol_start_poller(ctx->lvs, rpc_bdev_lvol_resv_step_done, ctx);
+	}
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_start_poller", rpc_bdev_lvol_resv_start_poller, SPDK_RPC_RUNTIME)
+
+/* bdev_lvol_resv_get_status: the reservation lvol of one lvolstore, or of all */
+struct rpc_bdev_lvol_resv_status {
+	char *lvs_name;
+};
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_resv_status_decoders[] = {
+	{"lvs_name", offsetof(struct rpc_bdev_lvol_resv_status, lvs_name), spdk_json_decode_string, true},
+};
+
+static void
+rpc_bdev_lvol_resv_get_status(struct spdk_jsonrpc_request *request,
+			      const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_status req = {};
+	struct spdk_json_write_ctx *w;
+	struct spdk_lvol_store *lvs = NULL;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	if (params != NULL &&
+	    spdk_json_decode_object(params, rpc_bdev_lvol_resv_status_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_resv_status_decoders), &req)) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+						 "spdk_json_decode_object failed");
+		goto out;
+	}
+	if (req.lvs_name != NULL) {
+		rc = vbdev_get_lvol_store_by_uuid_xor_name(NULL, req.lvs_name, &lvs);
+		if (rc != 0) {
+			spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+			goto out;
+		}
+	}
+	w = spdk_jsonrpc_begin_result(request);
+	spdk_json_write_array_begin(w);
+	for (lvs_bdev = vbdev_lvol_store_first(); lvs_bdev != NULL;
+	     lvs_bdev = vbdev_lvol_store_next(lvs_bdev)) {
+		if (lvs == NULL || lvs_bdev->lvs == lvs) {
+			vbdev_lvol_resv_lvol_status_json(lvs_bdev->lvs, w);
+		}
+	}
+	spdk_json_write_array_end(w);
+	spdk_jsonrpc_end_result(request, w);
+out:
+	free(req.lvs_name);
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_get_status", rpc_bdev_lvol_resv_get_status, SPDK_RPC_RUNTIME)
+
+/* bdev_lvol_resv_get_slot: an lvol's slot as it is on storage, decoded */
+struct rpc_bdev_lvol_resv_slot {
+	struct spdk_jsonrpc_request *request;
+	struct spdk_lvol *lvol;
+	char *lvol_name;
+};
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_resv_slot_decoders[] = {
+	{"lvol_name", offsetof(struct rpc_bdev_lvol_resv_slot, lvol_name), spdk_json_decode_string},
+};
+
+static void
+rpc_bdev_lvol_resv_write_uuid(struct spdk_json_write_ctx *w, const char *name, const uint8_t *raw)
+{
+	char str[SPDK_UUID_STRING_LEN];
+	struct spdk_uuid uuid;
+
+	memcpy(&uuid, raw, sizeof(uuid));
+	spdk_uuid_fmt_lower(str, sizeof(str), &uuid);
+	spdk_json_write_named_string(w, name, str);
+}
+
+static void
+rpc_bdev_lvol_resv_slot_read(void *cb_arg, int rc, const struct vbdev_lvol_resv_slot *slot)
+{
+	struct rpc_bdev_lvol_resv_slot *ctx = cb_arg;
+	struct spdk_lvol *lvol = ctx->lvol;
+	struct spdk_json_write_ctx *w;
+	const uint8_t *st = NULL;
+	const void *state;
+	size_t len = 0;
+	uint64_t gen = 0, held_gen = 0;
+	void *held = NULL;
+	size_t held_len = 0;
+	uint16_t i, n;
+	int src;
+
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(ctx->request, rc, spdk_strerror(-rc));
+		goto out;
+	}
+	src = vbdev_lvol_resv_slot_check(slot, lvol->map_id, &lvol->uuid, &state, &len, &gen);
+	w = spdk_jsonrpc_begin_result(ctx->request);
+	spdk_json_write_object_begin(w);
+	spdk_json_write_named_string(w, "name", lvol->unique_id);
+	spdk_json_write_named_uint32(w, "map_id", lvol->map_id);
+	spdk_json_write_named_string(w, "slot", src == 0 ? "state" : src == -ENOENT ? "empty" :
+				     src == -EILSEQ ? "torn" : "invalid");
+	if (src == 0) {
+		st = state;
+		spdk_json_write_named_uint64(w, "slot_gen", gen);
+		spdk_json_write_named_uint32(w, "rtype", st[6]);
+		n = from_le16(st + 8);
+		spdk_json_write_named_array_begin(w, "registrants");
+		for (i = 0; i < n && 32 + (size_t)(i + 1) * 32 <= len; i++) {
+			spdk_json_write_object_begin(w);
+			rpc_bdev_lvol_resv_write_uuid(w, "hostid", st + 32 + i * 32);
+			spdk_json_write_named_uint64(w, "rkey", from_le64(st + 32 + i * 32 + 16));
+			spdk_json_write_named_bool(w, "holder", st[7] == i);
+			spdk_json_write_object_end(w);
+		}
+		spdk_json_write_array_end(w);
+	}
+	/* What this node enforces: the same generation unless a poll is still due */
+	if (vbdev_lvol_resv_cache_copy(lvol, &held, &held_len) == 0 &&
+	    vbdev_lvol_resv_state_generation(held, held_len, &held_gen)) {
+		spdk_json_write_named_uint64(w, "held_gen", held_gen);
+	}
+	free(held);
+	spdk_json_write_object_end(w);
+	spdk_jsonrpc_end_result(ctx->request, w);
+out:
+	free(ctx->lvol_name);
+	free(ctx);
+}
+
+static void
+rpc_bdev_lvol_resv_get_slot(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_resv_slot *ctx;
+	struct spdk_bdev *bdev;
+
+	ctx = calloc(1, sizeof(*ctx));
+	if (ctx == NULL) {
+		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
+		return;
+	}
+	ctx->request = request;
+	if (spdk_json_decode_object(params, rpc_bdev_lvol_resv_slot_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_resv_slot_decoders), ctx)) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+						 "spdk_json_decode_object failed");
+		goto err;
+	}
+	bdev = spdk_bdev_get_by_name(ctx->lvol_name);
+	ctx->lvol = bdev ? vbdev_lvol_get_from_bdev(bdev) : NULL;
+	if (ctx->lvol == NULL) {
+		spdk_jsonrpc_send_error_response(request, -ENODEV, spdk_strerror(ENODEV));
+		goto err;
+	}
+	vbdev_lvol_resv_lvol_read_slot(ctx->lvol, rpc_bdev_lvol_resv_slot_read, ctx);
+	return;
+err:
+	free(ctx->lvol_name);
+	free(ctx);
+}
+SPDK_RPC_REGISTER("bdev_lvol_resv_get_slot", rpc_bdev_lvol_resv_get_slot, SPDK_RPC_RUNTIME)

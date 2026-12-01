@@ -1105,3 +1105,76 @@ def bdev_lvol_get_lvols(client, lvs_uuid=None, lvs_name=None):
     if lvs_name:
         params['lvs_name'] = lvs_name
     return client.call('bdev_lvol_get_lvols', params)
+
+
+def bdev_lvol_resv_create(client, lvs_name):
+    """Create the reservation lvol of an lvol store, on the lvol store's leader.
+
+    Args:
+        lvs_name: name of the lvol store
+
+    Returns:
+        Name, uuid, blob id and map id of the reservation lvol. If it already exists,
+        the call fails with -EEXIST and names the existing lvol.
+    """
+    return client.call('bdev_lvol_resv_create', {'lvs_name': lvs_name})
+
+
+def bdev_lvol_resv_register(client, lvs_name, uuid, blob_id):
+    """Open the reservation lvol on a node that is not the leader.
+
+    Args:
+        lvs_name: name of the lvol store
+        uuid: uuid of the reservation lvol, as bdev_lvol_resv_create returned it
+        blob_id: blob id of the reservation lvol, as bdev_lvol_resv_create returned it
+
+    Returns:
+        Name, uuid, blob id and map id of the reservation lvol. If it is already
+        registered, the call fails with -EEXIST.
+    """
+    return client.call('bdev_lvol_resv_register',
+                       {'lvs_name': lvs_name, 'uuid': uuid, 'blob_id': blob_id})
+
+
+def bdev_lvol_resv_activate(client, lvs_name):
+    """On the leader: write every lvol's reservation state held in memory into the
+    reservation lvol and mark it active. Fails with -EEXIST if already active.
+
+    Args:
+        lvs_name: name of the lvol store
+    """
+    return client.call('bdev_lvol_resv_activate', {'lvs_name': lvs_name})
+
+
+def bdev_lvol_resv_start_poller(client, lvs_name):
+    """On a node that is not the leader: load every lvol's reservation state from the
+    reservation lvol and start polling it. Fails with -EAGAIN before the leader
+    activated it, and with -EEXIST if it polls already.
+
+    Args:
+        lvs_name: name of the lvol store
+    """
+    return client.call('bdev_lvol_resv_start_poller', {'lvs_name': lvs_name})
+
+
+def bdev_lvol_resv_get_status(client, lvs_name=None):
+    """The reservation lvol of one lvol store, or of every lvol store, as this node
+    sees it: role, active, polling, generations, queued writes and the lease.
+
+    Args:
+        lvs_name: name of the lvol store (optional)
+    """
+    params = {}
+    if lvs_name:
+        params['lvs_name'] = lvs_name
+    return client.call('bdev_lvol_resv_get_status', params)
+
+
+def bdev_lvol_resv_get_slot(client, lvol_name):
+    """An lvol's reservation slot as it is on storage, decoded, and the generation
+    this node holds in memory.
+
+    Args:
+        lvol_name: name of the lvol bdev
+    """
+    return client.call('bdev_lvol_resv_get_slot', {'lvol_name': lvol_name})

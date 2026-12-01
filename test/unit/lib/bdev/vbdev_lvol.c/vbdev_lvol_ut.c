@@ -48,11 +48,66 @@ DEFINE_STUB_V(spdk_blob_set_io_priority_class, (struct spdk_blob *blob, int prio
 DEFINE_STUB_V(spdk_lvs_set_leader_by_uuid, (struct spdk_lvol_store *lvs, bool leader));
 DEFINE_STUB_V(spdk_lvol_set_leader_by_uuid, (const struct spdk_uuid *uuid, bool leader));
 DEFINE_STUB_V(spdk_lvs_update_on_failover, (struct spdk_lvol_store *lvs));
-DEFINE_STUB_V(spdk_lvol_update_on_failover, (struct spdk_lvol_store *lvs, struct spdk_lvol *lvol, bool send_md_thread));
+static int g_lvol_takeover_calls;
+void
+spdk_lvol_update_on_failover(struct spdk_lvol_store *lvs, struct spdk_lvol *lvol, bool send_md_thread)
+{
+	g_lvol_takeover_calls++;
+}
 DEFINE_STUB_V(spdk_lvs_grow_live, (struct spdk_lvol_store *lvs,
 				   spdk_lvs_op_complete cb_fn, void *cb_arg));
 DEFINE_STUB_V(spdk_change_redirect_state, (struct spdk_lvol_store *lvs, bool disconnect));
-DEFINE_STUB_V(spdk_lvs_check_active_process, (struct spdk_lvol_store *lvs, struct spdk_lvol *lvol, uint8_t type));
+/* The reservation lvol (vbdev_lvol_resv_lvol.c) has its own unit test */
+DEFINE_STUB(vbdev_lvol_resv_lvol_is_marked, bool, (struct spdk_lvol *lvol), false);
+DEFINE_STUB(vbdev_lvol_resv_lvol_attach, int, (struct spdk_lvol *lvol), 0);
+DEFINE_STUB_V(vbdev_lvol_resv_lvol_detach, (struct lvol_store_bdev *lvs_bdev,
+		vbdev_lvol_resv_lvol_done cb_fn, void *cb_arg));
+DEFINE_STUB(vbdev_lvol_resv_lvol_is_attached, bool, (struct spdk_lvol *lvol), false);
+static bool g_ut_lease_expired;
+bool
+vbdev_lvol_resv_lvol_lease_expired(struct spdk_lvol_store *lvs)
+{
+	return g_ut_lease_expired;
+}
+DEFINE_STUB_V(vbdev_lvol_resv_lvol_unclaim, (struct spdk_lvol_store *lvs));
+/* The reservation lvol writes slots: the leader's put goes there */
+static bool g_ut_writes_slots;
+static int g_ut_slot_writes;
+bool
+vbdev_lvol_resv_lvol_writes_slots(struct spdk_lvol_store *lvs)
+{
+	return g_ut_writes_slots;
+}
+
+static bool g_ut_polling;
+bool
+vbdev_lvol_resv_lvol_polling(struct spdk_lvol_store *lvs)
+{
+	return g_ut_polling;
+}
+DEFINE_STUB_V(vbdev_lvol_resv_lvol_load, (struct spdk_lvol_store *lvs));
+void
+vbdev_lvol_resv_lvol_write(struct spdk_lvol *lvol, const void *state, size_t len,
+			   vbdev_lvol_resv_lvol_done cb_fn, void *cb_arg)
+{
+	g_ut_slot_writes++;
+	cb_fn(cb_arg, 0);
+}
+static int g_ut_slot_reads, g_ut_slot_read_rc;
+void
+vbdev_lvol_resv_lvol_read_into_cache(struct spdk_lvol *lvol, vbdev_lvol_resv_lvol_done cb_fn,
+				     void *cb_arg)
+{
+	g_ut_slot_reads++;
+	cb_fn(cb_arg, g_ut_slot_read_rc);
+}
+
+static int g_lvs_takeover_calls;
+void
+spdk_lvs_check_active_process(struct spdk_lvol_store *lvs, struct spdk_lvol *lvol, uint8_t type)
+{
+	g_lvs_takeover_calls++;
+}
 DEFINE_STUB(spdk_lvs_ha_takeover_blocked, bool, (struct spdk_lvol_store *lvs), false);
 DEFINE_STUB_V(spdk_sub_stat_ext, (struct spdk_io_channel *ch));
 DEFINE_STUB_V(spdk_lvs_store_hublvol_channel, (struct spdk_lvol_store *lvs, struct spdk_io_channel *ch));
@@ -2938,13 +2993,15 @@ ut_resv_changed(struct spdk_bdev *bdev, void *ctx)
 	g_resv_changed_calls++;
 }
 
+static size_t ut_resv_enc(uint8_t *buf, uint64_t generation, uint64_t crkey);
+
 static void
 ut_lvol_resv_store(void)
 {
 	struct spdk_lvol_store lvs = {};
 	struct spdk_lvol lvol = {};
 	struct spdk_bdev bdev = {}, other = {};
-	uint8_t out[16];
+	uint8_t out[64], enc[32];
 	size_t len;
 
 	g_resv_xattr_set = false;
@@ -2974,33 +3031,50 @@ ut_lvol_resv_store(void)
 	len = sizeof(out);
 	CU_ASSERT(vbdev_lvol_resv_get(&bdev, out, &len) == -ENOENT);
 
-	/* A non-leader may not write the metadata */
+	/* A non-leader may not change the state */
 	lvol.leader = false;
-	vbdev_lvol_resv_put(&bdev, "state-1", 7, ut_resv_put_done, NULL);
+	lvol.map_id = 3;
+	g_ut_slot_writes = 0;
+	ut_resv_enc(enc, 1, 0x11);
+	vbdev_lvol_resv_put(&bdev, enc, 32, ut_resv_put_done, NULL);
 	poll_threads();
 	CU_ASSERT(g_resv_put_calls == 1);
 	CU_ASSERT(g_resv_put_rc == -EPERM);
-	CU_ASSERT(!g_resv_xattr_set);
-	CU_ASSERT(g_resv_sync_calls == 0);
 
-	/* The leader writes and syncs, and the copy follows */
+	/* Without an active reservation lvol the leader refuses: no other node could
+	 * learn the change, and the xattr is never written */
 	lvol.leader = true;
-	vbdev_lvol_resv_put(&bdev, "state-1", 7, ut_resv_put_done, NULL);
+	vbdev_lvol_resv_put(&bdev, enc, 32, ut_resv_put_done, NULL);
 	poll_threads();
 	CU_ASSERT(g_resv_put_calls == 2);
+	CU_ASSERT(g_resv_put_rc == -ENODEV);
+	CU_ASSERT(g_ut_slot_writes == 0);
+	CU_ASSERT(!g_resv_xattr_set && g_resv_sync_calls == 0);
+	len = sizeof(out);
+	CU_ASSERT(vbdev_lvol_resv_get(&bdev, out, &len) == -ENOENT);
+
+	/* With it, the leader writes the slot, and the copy follows */
+	g_ut_writes_slots = true;
+	vbdev_lvol_resv_put(&bdev, enc, 32, ut_resv_put_done, NULL);
+	poll_threads();
+	CU_ASSERT(g_resv_put_calls == 3);
 	CU_ASSERT(g_resv_put_rc == 0);
-	CU_ASSERT(g_resv_sync_calls == 1);
-	CU_ASSERT(g_resv_xattr_len == 7 && memcmp(g_resv_xattr, "state-1", 7) == 0);
+	CU_ASSERT(g_ut_slot_writes == 1);
+	CU_ASSERT(!g_resv_xattr_set);
 	len = sizeof(out);
 	CU_ASSERT(vbdev_lvol_resv_get(&bdev, out, &len) == 0);
-	CU_ASSERT(len == 7 && memcmp(out, "state-1", 7) == 0);
+	CU_ASSERT(len == 32 && memcmp(out, enc, 32) == 0);
 	len = 3;
 	CU_ASSERT(vbdev_lvol_resv_get(&bdev, out, &len) == -ENOBUFS);
-	CU_ASSERT(len == 7);
+	CU_ASSERT(len == 32);
+	g_ut_writes_slots = false;
+	free(lvol.resv_cache);
+	lvol.resv_cache = NULL;
 
-	/* Another node wrote; this one rereads on a refresh and says so */
+	/* Migration: the xattr an older target stored is read on a refresh, and said so */
 	memcpy(g_resv_xattr, "state-two", 9);
 	g_resv_xattr_len = 9;
+	g_resv_xattr_set = true;
 	vbdev_lvol_set_resv_changed_cb(ut_resv_changed, NULL);
 	g_lvs_refresh_fn(&lvs, NULL, NULL);
 	poll_threads();
@@ -3020,7 +3094,7 @@ ut_lvol_resv_store(void)
 	lvol.resv_cache = NULL;
 	/* The poller module init started: a thread with a poller never exits, and a
 	 * run of this test alone would never end */
-	spdk_poller_unregister(&g_resv_sync_poller);
+	spdk_poller_unregister(&g_resv_hub_keeper);
 	poll_threads();
 }
 
@@ -3263,14 +3337,14 @@ ut_lvol_resv_generation_order(void)
 	ut_resv_node_init(&n, false);
 
 	/* A newer state replaces the copy and says so; an older or equal one is ignored */
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 5, 0xa)) == 1);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, ut_resv_enc(buf, 5, 0xa)) == 0);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 5);
 	CU_ASSERT(g_resv_changed_calls == 1);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 4, 0xb)) == 0);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 5, 0xc)) == 0);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, ut_resv_enc(buf, 4, 0xb)) == 1);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, ut_resv_enc(buf, 5, 0xc)) == 1);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 5);
 	CU_ASSERT(g_resv_changed_calls == 1);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 7, 0xd)) == 1);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, ut_resv_enc(buf, 7, 0xd)) == 0);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 7);
 
 	/* Rereading metadata that is older than what this node already holds keeps it */
@@ -3282,25 +3356,20 @@ ut_lvol_resv_generation_order(void)
 	vbdev_lvol_resv_refresh(&n.lvol);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 8);
 
-	/* The leader owns the state: nothing is installed over it */
-	n.lvol.leader = true;
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 9, 0x1)) == -EPERM);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, "garbage", 7) == -EPERM);
-	n.lvol.leader = false;
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, "garbage", 7) == -EINVAL);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, "garbage", 7) == -EINVAL);
 
 	/* Nor a state lib/nvmf could not decode: a newer encoding version, a registrant
 	 * count the length does not carry, or a holder that is no registrant. (Copilot
 	 * review on #77, 4282821619.) */
 	ut_resv_enc(buf, 20, 0x1);
 	buf[4] = 2;
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, 32) == -EINVAL);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, 32) == -EINVAL);
 	ut_resv_enc(buf, 20, 0x1);
 	to_le16(&buf[8], 1);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, 32) == -EINVAL);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, 32) == -EINVAL);
 	ut_resv_enc(buf, 20, 0x1);
 	buf[7] = 0;
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, 32) == -EINVAL);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, 32) == -EINVAL);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 8);
 
 	ut_resv_node_fini(&n);
@@ -3323,7 +3392,7 @@ ut_lvol_resv_follower_keeps_fetched_state(void)
 	uint8_t buf[32];
 
 	ut_resv_node_init(&n, false);
-	CU_ASSERT(vbdev_lvol_resv_install(&n.bdev, buf, ut_resv_enc(buf, 5, 0xa)) == 1);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, buf, ut_resv_enc(buf, 5, 0xa)) == 0);
 	g_resv_xattr_set = false;
 	vbdev_lvol_resv_refresh(&n.lvol);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 5);
@@ -3333,47 +3402,6 @@ ut_lvol_resv_follower_keeps_fetched_state(void)
 	g_resv_xattr_set = true;
 	vbdev_lvol_resv_refresh(&n.lvol);
 	CU_ASSERT(ut_cached_generation(&n.bdev) == 6);
-
-	ut_resv_node_fini(&n);
-}
-
-/* A store whose sync fails leaves nothing behind: the previous value, or its absence,
- * is back in the metadata and synced, and the copy is the previous state. A store that
- * succeeds is the copy at once. (Copilot review on #77, 4282821766 and 4282821712.) */
-static void
-ut_lvol_resv_store_failure_restores_xattr(void)
-{
-	struct ut_resv_node n;
-	uint8_t enc[32];
-
-	ut_resv_node_init(&n, true);
-	g_resv_sync_calls = 0;
-
-	/* No state yet: a failed first store removes its value again */
-	g_resv_sync_next_rc = -EIO;
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 1, 0x11), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == -EIO);
-	CU_ASSERT(!g_resv_xattr_set);
-	CU_ASSERT(g_resv_sync_calls == 2);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == UINT64_MAX);
-
-	/* A stored state is the copy */
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 1, 0x11), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == 0);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 1);
-
-	/* A failed later store puts the stored state back */
-	g_resv_sync_calls = 0;
-	g_resv_sync_next_rc = -ENOMEM;
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 2, 0x22), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == -ENOMEM);
-	CU_ASSERT(g_resv_sync_calls == 2);
-	SPDK_CU_ASSERT_FATAL(g_resv_xattr_set && g_resv_xattr_len == 32);
-	CU_ASSERT(from_le64(&g_resv_xattr[16]) == 1);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 1);
 
 	ut_resv_node_fini(&n);
 }
@@ -3396,8 +3424,7 @@ ut_lvol_hub_resv_leader(void)
 	struct spdk_lvol hub = {};
 	struct spdk_bdev_io *io;
 	struct vbdev_lvol_resv_exec_msg msg = {};
-	uint8_t buf[4096], enc[32];
-	uint32_t epoch;
+	uint8_t buf[4096];
 
 	ut_resv_node_init(&n, true);
 	hub.lvol_store = &n.lvs;
@@ -3407,30 +3434,6 @@ ut_lvol_hub_resv_leader(void)
 	io->type = SPDK_BDEV_IO_TYPE_NVME_IO;
 	g_resv_put_calls = 0;
 	g_done_calls = 0;
-
-	/* The epoch changes with every stored change */
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EPOCH;
-	io->u.nvme_passthru.cmd.cdw10 = 3;
-	vbdev_lvol_hub_resv_request(&hub, io);
-	CU_ASSERT(g_done_calls == 1);
-	CU_ASSERT(g_done_sct == SPDK_NVME_SCT_GENERIC && g_done_sc == SPDK_NVME_SC_SUCCESS);
-	epoch = g_done_cdw0;
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 4, 0x44), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == 0);
-	vbdev_lvol_hub_resv_request(&hub, io);
-	CU_ASSERT(g_done_calls == 2);
-	CU_ASSERT(g_done_cdw0 != epoch);
-
-	/* A fetch returns the lvol's stored state and its length */
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_FETCH;
-	io->u.nvme_passthru.buf = buf;
-	io->u.nvme_passthru.nbytes = sizeof(buf);
-	vbdev_lvol_hub_resv_request(&hub, io);
-	CU_ASSERT(g_done_calls == 3);
-	CU_ASSERT(g_done_sc == SPDK_NVME_SC_SUCCESS);
-	CU_ASSERT(g_done_cdw0 == 32);
-	CU_ASSERT(memcmp(buf, enc, 32) == 0);
 
 	/* An exec reaches the registered executor as the host it names, and its answer
 	 * is the command's status */
@@ -3444,9 +3447,11 @@ ut_lvol_hub_resv_leader(void)
 	snprintf(msg.hostnqn, sizeof(msg.hostnqn), "nqn.host-b");
 	memcpy(buf, &msg, sizeof(msg));
 	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EXEC;
+	io->u.nvme_passthru.cmd.cdw10 = 3;
+	io->u.nvme_passthru.buf = buf;
 	io->u.nvme_passthru.nbytes = sizeof(msg);
 	vbdev_lvol_hub_resv_request(&hub, io);
-	CU_ASSERT(g_done_calls == 3);
+	CU_ASSERT(g_done_calls == 0);
 	CU_ASSERT(g_exec_bdev == &n.bdev);
 	CU_ASSERT(g_exec_msg_copy.opc == SPDK_NVME_OPC_RESERVATION_ACQUIRE);
 	CU_ASSERT(g_exec_msg_copy.cdw10 == 0x201);
@@ -3454,15 +3459,23 @@ ut_lvol_hub_resv_leader(void)
 	CU_ASSERT(strcmp(g_exec_msg_copy.hostnqn, "nqn.host-b") == 0);
 	g_exec_done(g_exec_done_arg, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_RESERVATION_CONFLICT);
 	poll_threads();
-	CU_ASSERT(g_done_calls == 4);
+	CU_ASSERT(g_done_calls == 1);
 	CU_ASSERT(g_done_sc == SPDK_NVME_SC_RESERVATION_CONFLICT);
+
+	/* The retired RESV_EPOCH (0xc4) and RESV_FETCH (0xc6) of older nodes */
+	io->u.nvme_passthru.cmd.opc = 0xc4;
+	vbdev_lvol_hub_resv_request(&hub, io);
+	CU_ASSERT(g_done_calls == 2 && g_done_sc == SPDK_NVME_SC_INVALID_OPCODE);
+	io->u.nvme_passthru.cmd.opc = 0xc6;
+	vbdev_lvol_hub_resv_request(&hub, io);
+	CU_ASSERT(g_done_calls == 3 && g_done_sc == SPDK_NVME_SC_INVALID_OPCODE);
+	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EXEC;
 
 	/* A message that is not one is refused, as is an unknown map id */
 	buf[0] ^= 0xff;
 	vbdev_lvol_hub_resv_request(&hub, io);
-	CU_ASSERT(g_done_calls == 5);
+	CU_ASSERT(g_done_calls == 4);
 	CU_ASSERT(g_done_sc == SPDK_NVME_SC_INVALID_FIELD);
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EPOCH;
 	io->u.nvme_passthru.cmd.cdw10 = 17;
 	vbdev_lvol_hub_resv_request(&hub, io);
 	CU_ASSERT(g_done_sc == SPDK_NVME_SC_INVALID_FIELD);
@@ -3477,7 +3490,7 @@ ut_lvol_hub_resv_leader(void)
 	CU_ASSERT(g_done_sc == SPDK_NVME_SC_INVALID_FIELD);
 	n.lvs.hub_dev.desc = NULL;
 
-	/* A node that is not the leader does not answer for the state */
+	/* A node that is not the leader executes nothing */
 	n.lvs.leader = false;
 	io->u.nvme_passthru.cmd.cdw10 = 3;
 	vbdev_lvol_hub_resv_request(&hub, io);
@@ -3500,7 +3513,8 @@ ut_lvol_hub_resv_as_nvmf_submits(void)
 	struct spdk_lvol hub = {};
 	struct spdk_bdev hub_bdev = {};
 	struct spdk_bdev_io *io;
-	uint8_t buf[4096], enc[32];
+	struct vbdev_lvol_resv_exec_msg msg = {};
+	uint8_t buf[sizeof(msg)];
 	struct iovec iov[2];
 	int calls;
 
@@ -3511,49 +3525,49 @@ ut_lvol_hub_resv_as_nvmf_submits(void)
 	hub_bdev.ctxt = &hub;
 	hub_bdev.fn_table = &vbdev_lvol_fn_table;
 	hub_bdev.module = &g_lvol_if;
+	vbdev_lvol_set_resv_exec_cb(ut_resv_exec, NULL);
 
 	/* What spdk_bdev_nvme_iov_passthru_md checks before it submits */
 	CU_ASSERT(hub_bdev.fn_table->io_type_supported(&hub, SPDK_BDEV_IO_TYPE_NVME_IO));
+
+	/* A forwarded command in the request's iovs, split as nvmf may */
+	msg.magic = VBDEV_LVOL_RESV_EXEC_MAGIC;
+	msg.version = 1;
+	msg.opc = SPDK_NVME_OPC_RESERVATION_REGISTER;
+	msg.data_len = 16;
+	msg.data[8] = 0x77;
+	memcpy(buf, &msg, sizeof(msg));
+	iov[0].iov_base = buf;
+	iov[0].iov_len = 16;
+	iov[1].iov_base = buf + 16;
+	iov[1].iov_len = sizeof(buf) - 16;
 
 	io = calloc(1, sizeof(*io) + sizeof(struct vbdev_lvol_io));
 	SPDK_CU_ASSERT_FATAL(io != NULL);
 	io->bdev = &hub_bdev;
 	io->type = SPDK_BDEV_IO_TYPE_NVME_IOV_MD;
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EPOCH;
+	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EXEC;
 	io->u.nvme_passthru.cmd.cdw10 = 3;
-	io->u.nvme_passthru.iovs = NULL;
-	io->u.nvme_passthru.iovcnt = 0;
-	io->u.nvme_passthru.nbytes = 0;
+	io->u.nvme_passthru.iovs = iov;
+	io->u.nvme_passthru.iovcnt = 2;
+	io->u.nvme_passthru.nbytes = sizeof(buf);
 	io->u.nvme_passthru.md_buf = NULL;
 	io->u.nvme_passthru.md_len = 0;
 	io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
 	calls = g_done_calls;
+	g_exec_bdev = NULL;
 
 	hub_bdev.fn_table->submit_request(g_ch, io);
+	CU_ASSERT(g_exec_bdev == &n.bdev);
+	CU_ASSERT(g_exec_msg_copy.opc == SPDK_NVME_OPC_RESERVATION_REGISTER);
+	CU_ASSERT(g_exec_msg_copy.data[8] == 0x77);
+	g_exec_done(g_exec_done_arg, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS);
+	poll_threads();
 	CU_ASSERT(g_done_calls == calls + 1);
 	CU_ASSERT(g_done_sct == SPDK_NVME_SCT_GENERIC && g_done_sc == SPDK_NVME_SC_SUCCESS);
 	CU_ASSERT(io->internal.status != SPDK_BDEV_IO_STATUS_FAILED);
 
-	/* A fetch writes the stored state into the request's iovs, split as nvmf may */
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 4, 0x44), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == 0);
-	memset(buf, 0, sizeof(buf));
-	iov[0].iov_base = buf;
-	iov[0].iov_len = 16;
-	iov[1].iov_base = buf + 16;
-	iov[1].iov_len = sizeof(buf) - 16;
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_FETCH;
-	io->u.nvme_passthru.iovs = iov;
-	io->u.nvme_passthru.iovcnt = 2;
-	io->u.nvme_passthru.nbytes = sizeof(buf);
-	calls = g_done_calls;
-	hub_bdev.fn_table->submit_request(g_ch, io);
-	CU_ASSERT(g_done_calls == calls + 1);
-	CU_ASSERT(g_done_sc == SPDK_NVME_SC_SUCCESS);
-	CU_ASSERT(g_done_cdw0 == 32);
-	CU_ASSERT(memcmp(buf, enc, 32) == 0);
-
+	vbdev_lvol_set_resv_exec_cb(NULL, NULL);
 	free(io);
 	ut_resv_node_fini(&n);
 }
@@ -3568,203 +3582,64 @@ ut_lvol_hub_resv_plain_io_ignores_stale_iovs(void)
 	struct ut_resv_node n;
 	struct spdk_lvol hub = {};
 	struct spdk_bdev_io *io;
-	uint8_t buf[4096], stale[16], enc[32];
+	struct vbdev_lvol_resv_exec_msg msg = {};
+	uint8_t buf[sizeof(msg)], stale[sizeof(msg)];
 	struct iovec stale_iov;
 
 	ut_resv_node_init(&n, true);
 	hub.lvol_store = &n.lvs;
 	hub.hublvol = true;
-	vbdev_lvol_resv_put(&n.bdev, enc, ut_resv_enc(enc, 4, 0x44), ut_resv_put_done, NULL);
-	poll_threads();
-	CU_ASSERT(g_resv_put_rc == 0);
+	vbdev_lvol_set_resv_exec_cb(ut_resv_exec, NULL);
+
+	msg.magic = VBDEV_LVOL_RESV_EXEC_MAGIC;
+	msg.version = 1;
+	msg.opc = SPDK_NVME_OPC_RESERVATION_RELEASE;
+	msg.data_len = 8;
+	memcpy(buf, &msg, sizeof(msg));
 
 	io = calloc(1, sizeof(*io) + sizeof(struct vbdev_lvol_io));
 	SPDK_CU_ASSERT_FATAL(io != NULL);
 	io->type = SPDK_BDEV_IO_TYPE_NVME_IO;
-	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_FETCH;
+	io->u.nvme_passthru.cmd.opc = VBDEV_LVOL_HUB_OPC_RESV_EXEC;
 	io->u.nvme_passthru.cmd.cdw10 = 3;
 	io->u.nvme_passthru.buf = buf;
 	io->u.nvme_passthru.nbytes = sizeof(buf);
-	/* Left over from an earlier NVME_IOV_MD, and too short for the state */
+	/* Left over from an earlier NVME_IOV_MD: another command's bytes */
 	memset(stale, 0xa5, sizeof(stale));
 	stale_iov.iov_base = stale;
 	stale_iov.iov_len = sizeof(stale);
 	io->u.nvme_passthru.iovs = &stale_iov;
 	io->u.nvme_passthru.iovcnt = 1;
-	memset(buf, 0, sizeof(buf));
+	g_exec_bdev = NULL;
 
+	/* The command is read from buf, not from the stale iovs */
 	vbdev_lvol_hub_resv_request(&hub, io);
+	CU_ASSERT(g_exec_bdev == &n.bdev);
+	CU_ASSERT(g_exec_msg_copy.opc == SPDK_NVME_OPC_RESERVATION_RELEASE);
+	g_exec_done(g_exec_done_arg, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS);
+	poll_threads();
 	CU_ASSERT(g_done_sc == SPDK_NVME_SC_SUCCESS);
-	CU_ASSERT(g_done_cdw0 == 32);
-	CU_ASSERT(memcmp(buf, enc, 32) == 0);
 	CU_ASSERT(stale[0] == 0xa5 && stale[sizeof(stale) - 1] == 0xa5);
 
+	vbdev_lvol_set_resv_exec_cb(NULL, NULL);
 	free(io);
 	ut_resv_node_fini(&n);
 }
 
-/* A hub that keeps failing must not be asked every poll: the first failure is retried
- * on the next poll, and each further one doubles the polls skipped, up to a cap. The
- * first success asks every poll again. */
+static void ut_resv_forward_done(void *cb_arg, int rc, uint8_t sct, uint8_t sc);
+
+/* A forwarded reservation command: one RESV_EXEC on the hub, which gets the channel */
 static void
-ut_lvol_resv_sync_backoff(void)
+ut_hub_send_exec(struct spdk_bdev *bdev)
 {
-	struct ut_resv_node n;
-	int fails, skipped, k;
+	struct vbdev_lvol_resv_exec_msg msg = {};
 
-	ut_resv_node_init(&n, false);
-	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
-	n.lvs.hub_dev.desc = (struct spdk_bdev_desc *)0x2;
-
-	for (fails = 1; fails <= 10; fails++) {
-		vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-		SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-		CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_EPOCH);
-		ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_INTERNAL_DEVICE_ERROR, NULL, 0);
-		CU_ASSERT(g_hub_ncmds == 0);
-		/* After the f-th failure in a row, 2^(f-1) - 1 polls send nothing, capped */
-		skipped = spdk_min((1 << (fails - 1)) - 1, VBDEV_LVOL_RESV_SYNC_MAX_SKIP);
-		for (k = 0; k < skipped; k++) {
-			vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-			CU_ASSERT(g_hub_ncmds == 0);
-		}
-	}
-
-	/* The first success asks on every poll again */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);	/* the fetch of the unseen epoch */
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	CU_ASSERT(g_hub_ncmds == 0);
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	CU_ASSERT(g_hub_ncmds == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	CU_ASSERT(g_hub_ncmds == 0);
-
-	ut_resv_node_fini(&n);
-}
-
-/*
- * A non-leader keeps the leader's state as the bytes it fetched, so a registrant's
- * same-key Register count (lib/nvmf's encoding) reaches every node
- * unchanged.
- */
-static void
-ut_lvol_resv_fetch_keeps_register_count(void)
-{
-	struct ut_resv_node n;
-	uint8_t enc[64], out[128];
-	size_t len = sizeof(out);
-
-	ut_resv_node_init(&n, false);
-	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
-	n.lvs.hub_dev.desc = (struct spdk_bdev_desc *)0x2;
-
-	memset(enc, 0, sizeof(enc));
-	memcpy(enc, "SBRV", 4);
-	enc[4] = 1;	/* the version lib/nvmf writes; the count is in the entry's bytes 24-27 */
-	enc[7] = 0xff;
-	enc[8] = 1;
-	to_le64(&enc[16], 5);
-	memset(&enc[32], 0x5a, 16);
-	to_le64(&enc[48], 0xa1);
-	to_le32(&enc[56], 3);
-
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_FETCH);
-	ut_hub_answer(sizeof(enc), SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, sizeof(enc));
-
-	SPDK_CU_ASSERT_FATAL(vbdev_lvol_resv_get(&n.bdev, out, &len) == 0);
-	CU_ASSERT(len == sizeof(enc));
-	CU_ASSERT(memcmp(out, enc, sizeof(enc)) == 0);
-	CU_ASSERT(from_le32(&out[56]) == 3);
-
-	ut_resv_node_fini(&n);
-}
-
-static void
-ut_lvol_resv_sync_from_leader(void)
-{
-	struct ut_resv_node n;
-	struct spdk_nvme_cmd cmd;
-	uint8_t enc[32];
-
-	ut_resv_node_init(&n, false);
-	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
-	n.lvs.hub_dev.desc = (struct spdk_bdev_desc *)0x2;
-
-	/* The first poll asks the leader for its epoch, and an unseen one fetches every lvol */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_EPOCH);
-	CU_ASSERT(g_hub_cmds[0].cmd.cdw10 == 3);
-	/* One poll at a time */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	CU_ASSERT(g_hub_ncmds == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_FETCH);
-	CU_ASSERT(g_hub_cmds[0].cmd.cdw10 == 3);
-	cmd = ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc,
-			    ut_resv_enc(enc, 3, 0x33));
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 3);
-	CU_ASSERT(g_resv_changed_calls == 1);
-	CU_ASSERT(g_resv_changed_bdev == &n.bdev);
-
-	/* The same epoch fetches nothing */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	CU_ASSERT(g_hub_ncmds == 0);
-
-	/* A changed epoch fetches again; a state older than the one held is not applied */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10002, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 2, 0x22));
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 3);
-	CU_ASSERT(g_resv_changed_calls == 1);
-
-	/* A failed fetch is retried on the next poll, though the epoch did not change */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10003, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_NAMESPACE_NOT_READY, NULL, 0);
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10003, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 4, 0x44));
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 4);
-
-	/* A state that arrives but cannot be installed fails the round: the next poll
-	 * fetches again although the epoch is the same. (Copilot review on #77,
-	 * 4282821821.) */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10004, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_resv_enc(enc, 5, 0x55);
-	enc[4] = 2;
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, 32);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 4);
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10004, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_FETCH);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 5, 0x55));
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 5);
-
-	/* No hub, or this node is the leader: nothing is asked */
-	n.lvs.hub_dev.state = HUBLVOL_DISCONNECTED;
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	CU_ASSERT(g_hub_ncmds == 0);
-	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
-	n.lvs.leader = true;
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	CU_ASSERT(g_hub_ncmds == 0);
-	(void)cmd;
-
-	ut_resv_node_fini(&n);
+	msg.magic = VBDEV_LVOL_RESV_EXEC_MAGIC;
+	msg.version = 1;
+	msg.opc = SPDK_NVME_OPC_RESERVATION_REGISTER;
+	msg.data_len = 16;
+	vbdev_lvol_resv_forward(bdev, &msg, ut_resv_forward_done, NULL);
+	poll_threads();
 }
 
 /* A hub that disconnects gives back its channel, once the command in flight on it
@@ -3779,17 +3654,17 @@ ut_lvol_resv_hub_released_on_disconnect(void)
 	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
 	n.lvs.hub_dev.desc = UT_HUB_DESC;
 
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
+	ut_hub_send_exec(&n.bdev);
 	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
 	CU_ASSERT(g_ut_hub_channels == 1);
 
-	/* The hub goes away while the epoch request is still out */
+	/* The hub goes away while the command is still out */
 	n.lvs.hub_dev.state = HUBLVOL_NOT_CONNECTED;
-	vbdev_lvol_resv_sync_poll(NULL);
+	vbdev_lvol_resv_hub_keep(NULL);
 	poll_threads();
 	CU_ASSERT(g_ut_hub_channels == 1);	/* not while a command uses it */
 	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_ABORTED_SQ_DELETION, NULL, 0);
-	vbdev_lvol_resv_sync_poll(NULL);
+	vbdev_lvol_resv_hub_keep(NULL);
 	poll_threads();
 	CU_ASSERT(g_ut_hub_channels == 0);
 	CU_ASSERT(ut_hub_unregister());
@@ -3808,13 +3683,12 @@ ut_lvol_resv_hub_released_on_leadership(void)
 	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
 	n.lvs.hub_dev.desc = UT_HUB_DESC;
 
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_ABORTED_SQ_DELETION, NULL, 0);
+	ut_hub_send_exec(&n.bdev);
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 	CU_ASSERT(g_ut_hub_channels == 1);
 
 	n.lvs.leader = true;
-	vbdev_lvol_resv_sync_poll(NULL);
+	vbdev_lvol_resv_hub_keep(NULL);
 	poll_threads();
 	CU_ASSERT(g_ut_hub_channels == 0);
 	CU_ASSERT(ut_hub_unregister());
@@ -3841,10 +3715,9 @@ ut_lvol_resv_hub_released_on_lvs_remove(void)
 	lb->req = req;
 	TAILQ_INSERT_TAIL(&g_spdk_lvol_pairs, lb, lvol_stores);
 
-	vbdev_lvol_resv_sync_lvs(lb);
+	ut_hub_send_exec(&n.bdev);
 	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_ABORTED_SQ_DELETION, NULL, 0);
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 	CU_ASSERT(g_ut_hub_channels == 1);
 
 	_vbdev_lvs_remove_cb(lb, 0);	/* frees lb and req */
@@ -3882,10 +3755,8 @@ ut_lvol_resv_hub_detached_before_unload(void)
 	lb->lvs = &n.lvs;
 	TAILQ_INSERT_TAIL(&g_spdk_lvol_pairs, lb, lvol_stores);
 
-	/* A fetch is out on the hub when the lvolstore is removed */
-	vbdev_lvol_resv_sync_lvs(lb);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
+	/* A forwarded command is out on the hub when the lvolstore is removed */
+	ut_hub_send_exec(&n.bdev);
 	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
 	SPDK_CU_ASSERT_FATAL(lb->resv_hub != NULL);
 	g_unload_watch_hub = lb->resv_hub;
@@ -3897,7 +3768,7 @@ ut_lvol_resv_hub_detached_before_unload(void)
 	poll_threads();
 	CU_ASSERT(!g_unload_saw_hub_attached);
 
-	/* The fetch completes after the lvolstore is gone, and finds nothing */
+	/* The command completes after the lvolstore is gone, and finds nothing */
 	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 	poll_threads();
 	CU_ASSERT(g_ut_hub_channels == 0);
@@ -3909,10 +3780,10 @@ ut_lvol_resv_hub_detached_before_unload(void)
 }
 
 /* lib/lvol frees the lvolstore when it starts the blobstore unload or destroy, and
- * lvs_bdev stays on g_spdk_lvol_pairs until that completes. In between, neither the
- * sync poller nor a sync it queued just before may follow lvs_bdev->lvs, nor make a
- * new hub (test_replication exec_sync_lvs_mga_source_degraded: ASan
- * heap-use-after-free in vbdev_lvol_resv_sync_poll during bdev_lvol_delete_lvstore). */
+ * lvs_bdev stays on g_spdk_lvol_pairs until that completes. In between, the hub keeper
+ * may not follow lvs_bdev->lvs, nor make a new hub (test_replication
+ * exec_sync_lvs_mga_source_degraded: ASan heap-use-after-free in the poller that
+ * preceded it during bdev_lvol_delete_lvstore). */
 /* On a secondary, the delete of a snapshot starts a failover update of the
  * snapshot above it. A delete of that blob while the update runs answers
  * -EBUSY at once (the control plane retries) and touches nothing. */
@@ -4007,7 +3878,7 @@ ut_lvol_destroy_secondary_phantom_clone(void)
 }
 
 static void
-ut_lvol_resv_sync_skips_detached_lvs(void)
+ut_lvol_resv_hub_keep_skips_detached_lvs(void)
 {
 	struct ut_resv_node *n;
 	struct lvol_store_bdev *lb;
@@ -4023,14 +3894,14 @@ ut_lvol_resv_sync_skips_detached_lvs(void)
 	lb->lvs = &n->lvs;
 	TAILQ_INSERT_TAIL(&g_spdk_lvol_pairs, lb, lvol_stores);
 
-	/* The poller queues a sync, then the removal starts: the hub lets go of the
-	 * lvolstore and lib/lvol frees it while lb is still registered */
-	vbdev_lvol_resv_sync_poll(NULL);
+	/* The keeper runs, then the removal starts: the hub lets go of the lvolstore
+	 * and lib/lvol frees it while lb is still registered */
+	vbdev_lvol_resv_hub_keep(NULL);
 	vbdev_lvol_resv_hub_detach(lb);
 	free(n);
 
-	poll_threads();		/* the sync queued before the removal */
-	vbdev_lvol_resv_sync_poll(NULL);
+	poll_threads();
+	vbdev_lvol_resv_hub_keep(NULL);
 	poll_threads();
 	CU_ASSERT(g_hub_ncmds == 0);
 	CU_ASSERT(lb->resv_hub == NULL);
@@ -4056,9 +3927,8 @@ ut_lvol_resv_hub_released_on_close(void)
 	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
 	n.lvs.hub_dev.desc = UT_HUB_DESC;
 
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_ABORTED_SQ_DELETION, NULL, 0);
+	ut_hub_send_exec(&n.bdev);
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 	CU_ASSERT(g_ut_hub_channels == 1);
 
 	vbdev_lvol_on_hub_close(&n.lvs, NULL);
@@ -4066,13 +3936,10 @@ ut_lvol_resv_hub_released_on_close(void)
 	CU_ASSERT(g_ut_hub_channels == 0);
 
 	/* The hub is back, its descriptor at the same address: a new channel is got */
-	vbdev_lvol_resv_sync_lvs(&n.lvs_bdev);
+	ut_hub_send_exec(&n.bdev);
 	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
 	CU_ASSERT(g_ut_hub_channels == 1);
-	ut_hub_answer(0x10001, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	/* The earlier fetch failed, so the same epoch fetches again */
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_ABORTED_SQ_DELETION, NULL, 0);
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 
 	ut_resv_node_fini(&n);
 }
@@ -4097,13 +3964,13 @@ ut_lvol_resv_hub_command_outlives_lvs(void)
 	lb->req = req;
 	TAILQ_INSERT_TAIL(&g_spdk_lvol_pairs, lb, lvol_stores);
 
-	vbdev_lvol_resv_sync_lvs(lb);
+	ut_hub_send_exec(&n.bdev);
 	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	_vbdev_lvs_remove_cb(lb, 0);	/* frees lb while the epoch request is out */
+	_vbdev_lvs_remove_cb(lb, 0);	/* frees lb while the command is out */
 	poll_threads();
 	CU_ASSERT(g_ut_hub_channels == 1);	/* not while a command uses it */
-	/* The answer would start a fetch of every lvol if it reached the lvolstore */
-	ut_hub_answer(0x10009, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
+	/* The answer would read the lvol's slot if it reached the lvolstore */
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
 	CU_ASSERT(g_hub_ncmds == 0);
 	CU_ASSERT(g_ut_hub_channels == 0);
 	CU_ASSERT(ut_hub_unregister());
@@ -4123,37 +3990,11 @@ ut_resv_forward_done(void *cb_arg, int rc, uint8_t sct, uint8_t sc)
 	g_fwd_sc = sc;
 }
 
-/* A restarted target starts with the C library's default seed, as a fresh process does:
- * its epoch incarnation must not repeat the one before the restart */
-static void
-ut_lvol_resv_epoch_incarnation(void)
-{
-	struct lvol_store_bdev lvs_bdev = {};
-	uint32_t first, epoch;
-	bool repeated = true;
-	int i;
-
-	srand(1);
-	first = vbdev_lvol_resv_epoch(&lvs_bdev);
-	CU_ASSERT(first != 0);
-	for (i = 0; i < 8; i++) {
-		srand(1);
-		lvs_bdev.resv_epoch = 0;
-		epoch = vbdev_lvol_resv_epoch(&lvs_bdev);
-		CU_ASSERT((epoch & 0xffff) == 0 && epoch != 0);
-		if (epoch != first) {
-			repeated = false;
-		}
-	}
-	CU_ASSERT(!repeated);
-}
-
 static void
 ut_lvol_resv_forward(void)
 {
 	struct ut_resv_node n;
 	struct vbdev_lvol_resv_exec_msg msg = {}, sent;
-	uint8_t enc[32];
 
 	ut_resv_node_init(&n, false);
 	n.lvs.hub_dev.state = HUBLVOL_CONNECTED;
@@ -4164,8 +4005,11 @@ ut_lvol_resv_forward(void)
 	msg.data_len = 16;
 	msg.data[8] = 0x55;
 
-	/* The command goes to the leader, then the state it left is fetched and installed
-	 * before the answer is given */
+	/* The command goes to the leader; once it answers, the state it left is read from
+	 * the lvol's slot before the answer is given */
+	g_ut_polling = true;
+	g_ut_slot_reads = 0;
+	g_ut_slot_read_rc = 0;
 	g_fwd_rc = 1;
 	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
 	poll_threads();
@@ -4176,60 +4020,210 @@ ut_lvol_resv_forward(void)
 	memcpy(&sent, g_hub_cmds[0].buf, sizeof(sent));
 	CU_ASSERT(sent.opc == SPDK_NVME_OPC_RESERVATION_REGISTER && sent.data[8] == 0x55);
 	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	CU_ASSERT(g_fwd_rc == 1);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_FETCH);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 6, 0x55));
+	poll_threads();
 	CU_ASSERT(g_fwd_rc == 0);
 	CU_ASSERT(g_fwd_sct == SPDK_NVME_SCT_GENERIC && g_fwd_sc == SPDK_NVME_SC_SUCCESS);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 6);
-
-	/* A fetch that fails is asked again: the answer waits for the state */
-	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
-	poll_threads();
-	g_fwd_rc = 1;
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_INTERNAL_DEVICE_ERROR, NULL, 0);
-	CU_ASSERT(g_fwd_rc == 1);
-	SPDK_CU_ASSERT_FATAL(g_hub_ncmds == 1);
-	CU_ASSERT(g_hub_cmds[0].cmd.opc == VBDEV_LVOL_HUB_OPC_RESV_FETCH);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 7, 0x55));
-	CU_ASSERT(g_fwd_rc == 0);
-	CU_ASSERT(g_fwd_sc == SPDK_NVME_SC_SUCCESS);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 7);
-
-	/* State that cannot be installed is fetched again too, and a forward whose state
-	 * never arrives fails rather than answering with what this node no longer
-	 * enforces */
-	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
-	poll_threads();
-	g_fwd_rc = 1;
-	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
-	ut_hub_answer(7, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, "garbage", 7);
-	CU_ASSERT(g_fwd_rc == 1);
-	while (g_hub_ncmds > 0 && g_fwd_rc == 1) {
-		ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_INTERNAL_DEVICE_ERROR, NULL, 0);
-	}
-	CU_ASSERT(g_fwd_rc == -EIO);
+	CU_ASSERT(g_ut_slot_reads == 1);
 	CU_ASSERT(g_hub_ncmds == 0);
-	CU_ASSERT(ut_cached_generation(&n.bdev) == 7);
 
-	/* The leader's refusal is the answer */
+	/* The leader's refusal is the answer, read the same way */
 	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
 	poll_threads();
 	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_RESERVATION_CONFLICT, NULL, 0);
-	ut_hub_answer(32, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, enc, ut_resv_enc(enc, 6, 0x55));
+	poll_threads();
 	CU_ASSERT(g_fwd_rc == 0);
 	CU_ASSERT(g_fwd_sc == SPDK_NVME_SC_RESERVATION_CONFLICT);
+	CU_ASSERT(g_ut_slot_reads == 2);
 
-	/* Without a hub there is nobody to forward to */
+	/* A slot that cannot be read: the forward fails rather than answer with state
+	 * this node does not enforce */
+	g_ut_slot_read_rc = -EILSEQ;
+	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
+	poll_threads();
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
+	poll_threads();
+	CU_ASSERT(g_fwd_rc == -EIO);
+	g_ut_slot_read_rc = 0;
+
+	/* A node that does not poll the reservation lvol cannot learn it at all */
+	g_ut_polling = false;
+	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
+	poll_threads();
+	ut_hub_answer(0, SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS, NULL, 0);
+	poll_threads();
+	CU_ASSERT(g_fwd_rc == -EIO);
+	CU_ASSERT(g_ut_slot_reads == 3);
+
+	/* Without a hub there is nobody to forward to. In redirect mode the hub is
+	 * expected back: no takeover */
 	n.lvs.hub_dev.state = HUBLVOL_DISCONNECTED;
+	g_lvs_takeover_calls = 0;
+	g_lvol_takeover_calls = 0;
 	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
 	poll_threads();
 	CU_ASSERT(g_fwd_rc == -ENOTCONN);
 	CU_ASSERT(g_hub_ncmds == 0);
+	CU_ASSERT(g_lvs_takeover_calls == 0);
+	CU_ASSERT(g_lvol_takeover_calls == 0);
+
+	/* The failover op ran (the leader is gone): the command starts the takeover, as a
+	 * write would, and the host gets a retryable answer. 27 Nov: a standby MDS that
+	 * sends no data IO waited 2 min 51 s for the dead leader's node to return */
+	n.lvs.skip_redirecting = true;
+	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
+	poll_threads();
+	CU_ASSERT(g_fwd_rc == -ENOTCONN);
+	CU_ASSERT(g_hub_ncmds == 0);
+	CU_ASSERT(g_lvs_takeover_calls == 1);
+	CU_ASSERT(g_lvol_takeover_calls == 1);
+
+	/* A takeover already running is not started again */
+	n.lvs.update_in_progress = true;
+	n.lvol.update_in_progress = true;
+	vbdev_lvol_resv_forward(&n.bdev, &msg, ut_resv_forward_done, NULL);
+	poll_threads();
+	CU_ASSERT(g_fwd_rc == -ENOTCONN);
+	CU_ASSERT(g_lvs_takeover_calls == 1);
+	CU_ASSERT(g_lvol_takeover_calls == 1);
+	n.lvs.update_in_progress = false;
+	n.lvol.update_in_progress = false;
+	n.lvs.skip_redirecting = false;
 
 	ut_resv_node_fini(&n);
+}
+
+
+/* An encoded state: rtype, holder index (0xff none) and the registrants' (uuid byte,
+ * rkey) */
+static size_t
+ut_resv_state(uint8_t *buf, uint64_t gen, uint8_t rtype, uint8_t holder,
+	      const uint8_t *hosts, const uint64_t *keys, uint16_t n)
+{
+	uint16_t i;
+
+	memset(buf, 0, 32 + (size_t)n * 32);
+	memcpy(buf, "SBRV", 4);
+	buf[4] = 1;
+	buf[6] = rtype;
+	buf[7] = holder;
+	to_le16(&buf[8], n);
+	to_le64(&buf[16], gen);
+	for (i = 0; i < n; i++) {
+		buf[32 + i * 32] = hosts[i];
+		to_le64(&buf[32 + i * 32 + 16], keys[i]);
+		to_le32(&buf[32 + i * 32 + 24], 1);
+	}
+	return 32 + (size_t)n * 32;
+}
+
+/* Which changes take access away, and so wait before the host hears success */
+static void
+ut_lvol_resv_takes_access(void)
+{
+	uint8_t a[256], b[256];
+	uint8_t h12[] = {1, 2}, h123[] = {1, 2, 3}, h1[] = {1};
+	uint64_t k12[] = {10, 20}, k123[] = {10, 20, 30}, k1[] = {10}, k1x[] = {11, 20};
+	size_t la, lb;
+
+	/* First state: a plain register restricts nobody, a reservation does */
+	lb = ut_resv_state(b, 1, 0, 0xff, h1, k1, 1);
+	CU_ASSERT(!vbdev_lvol_resv_takes_access(NULL, 0, b, lb));
+	lb = ut_resv_state(b, 1, 4, 0, h1, k1, 1);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(NULL, 0, b, lb));
+
+	/* Register of another host: no */
+	la = ut_resv_state(a, 1, 4, 0, h12, k12, 2);
+	lb = ut_resv_state(b, 2, 4, 0, h123, k123, 3);
+	CU_ASSERT(!vbdev_lvol_resv_takes_access(a, la, b, lb));
+	/* Unregister or preempt of host 2: yes */
+	lb = ut_resv_state(b, 2, 4, 0, h1, k1, 1);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(a, la, b, lb));
+	/* A registrant's key replaced: yes */
+	lb = ut_resv_state(b, 2, 4, 0, h12, k1x, 2);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(a, la, b, lb));
+	/* Holder moves to host 2 (preempt and acquire): yes */
+	lb = ut_resv_state(b, 2, 4, 1, h12, k12, 2);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(a, la, b, lb));
+	/* Type changes or the reservation is released: yes */
+	lb = ut_resv_state(b, 2, 1, 0, h12, k12, 2);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(a, la, b, lb));
+	lb = ut_resv_state(b, 2, 0, 0xff, h12, k12, 2);
+	CU_ASSERT(vbdev_lvol_resv_takes_access(a, la, b, lb));
+	/* Nothing but the generation changes: no */
+	lb = ut_resv_state(b, 2, 4, 0, h12, k12, 2);
+	CU_ASSERT(!vbdev_lvol_resv_takes_access(a, la, b, lb));
+}
+
+static void
+ut_resv_removal_done(void *cb_arg, int rc)
+{
+	g_resv_put_calls++;
+	g_resv_put_rc = rc;
+}
+
+/* With the reservation lvol, the leader holds the answer to a removal until every
+ * other node polled it */
+static void
+ut_lvol_resv_removal_wait(void)
+{
+	struct ut_resv_node n;
+	uint8_t st[256];
+	uint8_t h12[] = {1, 2}, h1[] = {1}, h123[] = {1, 2, 3};
+	uint64_t k12[] = {10, 20}, k1[] = {10}, k123[] = {10, 20, 30};
+	size_t len;
+
+	ut_resv_node_init(&n, true);
+	g_ut_writes_slots = true;
+	g_ut_slot_writes = 0;
+	g_resv_put_calls = 0;
+	len = ut_resv_state(st, 5, 4, 0, h12, k12, 2);
+	CU_ASSERT(vbdev_lvol_resv_cache_apply(&n.lvol, st, len) == 0);
+
+	/* Host 2 preempted: written, but answered one wait later */
+	len = ut_resv_state(st, 6, 4, 0, h1, k1, 1);
+	vbdev_lvol_resv_put(&n.bdev, st, len, ut_resv_removal_done, NULL);
+	poll_threads();
+	CU_ASSERT(g_ut_slot_writes == 1);
+	CU_ASSERT(g_resv_put_calls == 0);
+	CU_ASSERT(ut_cached_generation(&n.bdev) == 6);
+	spdk_delay_us(VBDEV_LVOL_RESV_REMOVAL_WAIT_US - 1);
+	poll_threads();
+	CU_ASSERT(g_resv_put_calls == 0);
+	spdk_delay_us(1);
+	poll_threads();
+	CU_ASSERT(g_resv_put_calls == 1 && g_resv_put_rc == 0);
+
+	/* A new registrant: answered at once */
+	len = ut_resv_state(st, 7, 4, 0, h123, k123, 3);
+	vbdev_lvol_resv_put(&n.bdev, st, len, ut_resv_removal_done, NULL);
+	poll_threads();
+	CU_ASSERT(g_resv_put_calls == 2 && g_resv_put_rc == 0);
+	CU_ASSERT(g_ut_slot_writes == 2);
+
+	g_ut_writes_slots = false;
+	ut_resv_node_fini(&n);
+}
+
+
+/* A non-leader whose polls of the reservation lvol stopped turns a host's IO back
+ * with ANA transition instead of redirecting it with state that may miss a fence */
+static void
+ut_lvol_resv_lease_rejects(void)
+{
+	struct spdk_lvol_store lvs = {};
+	struct spdk_bdev_io bdev_io = {};
+
+	g_done_calls = 0;
+	g_ut_lease_expired = false;
+	CU_ASSERT(!vbdev_lvol_resv_lease_rejects(&lvs, &bdev_io));
+	CU_ASSERT(g_done_calls == 0);
+
+	g_ut_lease_expired = true;
+	CU_ASSERT(vbdev_lvol_resv_lease_rejects(&lvs, &bdev_io));
+	CU_ASSERT(g_done_calls == 1);
+	CU_ASSERT(g_done_sct == SPDK_NVME_SCT_PATH);
+	CU_ASSERT(g_done_sc == SPDK_NVME_SC_ASYMMETRIC_ACCESS_TRANSITION);
+	g_ut_lease_expired = false;
 }
 
 
@@ -4246,24 +4240,22 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_resv_store);
 	CU_ADD_TEST(suite, ut_lvol_resv_generation_order);
 	CU_ADD_TEST(suite, ut_lvol_hub_resv_leader);
-	CU_ADD_TEST(suite, ut_lvol_resv_sync_from_leader);
-	CU_ADD_TEST(suite, ut_lvol_resv_fetch_keeps_register_count);
 	CU_ADD_TEST(suite, ut_lvol_hub_resv_as_nvmf_submits);
 	CU_ADD_TEST(suite, ut_lvol_hub_resv_plain_io_ignores_stale_iovs);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_detached_before_unload);
-	CU_ADD_TEST(suite, ut_lvol_resv_sync_skips_detached_lvs);
+	CU_ADD_TEST(suite, ut_lvol_resv_hub_keep_skips_detached_lvs);
 	CU_ADD_TEST(suite, ut_lvol_destroy_secondary_busy_while_updating);
 	CU_ADD_TEST(suite, ut_lvol_destroy_secondary_phantom_clone);
 	CU_ADD_TEST(suite, ut_lvol_resv_follower_keeps_fetched_state);
-	CU_ADD_TEST(suite, ut_lvol_resv_store_failure_restores_xattr);
-	CU_ADD_TEST(suite, ut_lvol_resv_sync_backoff);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_released_on_disconnect);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_released_on_leadership);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_released_on_lvs_remove);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_released_on_close);
 	CU_ADD_TEST(suite, ut_lvol_resv_hub_command_outlives_lvs);
-	CU_ADD_TEST(suite, ut_lvol_resv_epoch_incarnation);
 	CU_ADD_TEST(suite, ut_lvol_resv_forward);
+	CU_ADD_TEST(suite, ut_lvol_resv_takes_access);
+	CU_ADD_TEST(suite, ut_lvol_resv_removal_wait);
+	CU_ADD_TEST(suite, ut_lvol_resv_lease_rejects);
 	CU_ADD_TEST(suite, ut_lvs_init);
 	CU_ADD_TEST(suite, ut_lvol_init);
 	CU_ADD_TEST(suite, ut_lvol_snapshot);

@@ -498,6 +498,10 @@ struct spdk_lvol_store {
 	 *            leadership set by the control plane (bdev_lvol_set_leader) clears it.
 	 *            Until then such IO completes with an ANA-inaccessible path error. */
 	bool				ha_takeover_blocked;
+	/* The reservation lvol is polled: IO this node redirects to the leader needs a
+	 * lease, the start of the last good poll (module/bdev/lvol/vbdev_lvol_resv_lvol.c) */
+	bool				resv_lease;
+	uint64_t			resv_lease_tsc;
 	/* ha_ana_restore_port: client port whose listeners' ANA state the fence set to
 	 *            inaccessible and that waits for the control plane's leadership set
 	 *            before it is restored (primary role only: a primary that does not lead
