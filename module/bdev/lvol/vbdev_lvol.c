@@ -14,6 +14,7 @@
 #include "spdk/util.h"
 #include "spdk_internal/thread.h"
 #include "vbdev_lvol.h"
+#include "vbdev_lvol_resv_lvol.h"
 
 #include <sys/random.h>
 
@@ -718,6 +719,34 @@ _vbdev_lvol_unregister_cb(void *ctx, int lvolerrno)
 	free(lvol_bdev);
 }
 
+/* The reservation lvol's store is gone, with no IO in flight: the lvol may close */
+/*
+ * A non-leader redirects a host's IO to the leader after its own NVMe-oF target
+ * checked it against the reservations this node holds. When this node's polls of the
+ * reservation lvol stopped working (a stuck read) for longer than its lease, that
+ * state may miss a fence the leader already answered: the IO is turned back with
+ * ANA transition, which the host retries, until a poll works again. IO that starts
+ * a takeover never comes here, so an expired lease does not block one.
+ */
+static bool
+vbdev_lvol_resv_lease_rejects(struct spdk_lvol_store *lvs, struct spdk_bdev_io *bdev_io)
+{
+	if (spdk_likely(!vbdev_lvol_resv_lvol_lease_expired(lvs))) {
+		return false;
+	}
+	spdk_bdev_io_complete_nvme_status(bdev_io, 0, SPDK_NVME_SCT_PATH,
+					  SPDK_NVME_SC_ASYMMETRIC_ACCESS_TRANSITION);
+	return true;
+}
+
+static void
+vbdev_lvol_unregister_resv_detached(void *cb_arg, int rc)
+{
+	struct lvol_bdev *lvol_bdev = cb_arg;
+
+	spdk_lvol_close(lvol_bdev->lvol, _vbdev_lvol_unregister_cb, lvol_bdev);
+}
+
 static int
 vbdev_lvol_unregister(void *ctx)
 {
@@ -728,6 +757,15 @@ vbdev_lvol_unregister(void *ctx)
 	lvol_bdev = SPDK_CONTAINEROF(lvol->bdev, struct lvol_bdev, bdev);
 
 	spdk_bdev_alias_del_all(lvol->bdev);
+	if (vbdev_lvol_resv_lvol_is_attached(lvol)) {
+		/* Every path that closes the reservation lvol comes here: lvolstore delete
+		 * and unload, shutdown, hot removal. Its poller stops and its IO drains
+		 * before the blob closes, and its blobstore channel goes before the
+		 * blobstore unloads, which would wait for it forever */
+		vbdev_lvol_resv_lvol_detach(vbdev_get_lvs_bdev_by_lvs(lvol->lvol_store),
+					    vbdev_lvol_unregister_resv_detached, lvol_bdev);
+		return 1;
+	}
 	spdk_lvol_close(lvol, _vbdev_lvol_unregister_cb, lvol_bdev);
 
 	/* return 1 to indicate we have an operation that must finish asynchronously before the
@@ -900,7 +938,18 @@ vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb
 {
 	// struct lvol_store_bdev *lvs_bdev;
 	struct spdk_lvol_store *lvs = lvol->lvol_store;
+	struct lvol_store_bdev *resv_lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
 	size_t count;
+
+	/* The reservation lvol holds every lvol's reservations: it goes only with its
+	 * lvolstore */
+	if (vbdev_lvol_resv_lvol_is_marked(lvol) &&
+	    (resv_lvs_bdev == NULL || !resv_lvs_bdev->removal_in_progress)) {
+		SPDK_ERRLOG("lvol %s: cannot destroy the reservation lvol of its lvolstore\n",
+			    lvol->unique_id);
+		cb_fn(cb_arg, -EPERM);
+		return;
+	}
 
 	if (lvol->action_in_progress == true) {
 		SPDK_ERRLOG("lvol %s: cannot destroy: has other action in progress.\n", lvol->unique_id);
@@ -2389,6 +2438,9 @@ vbdev_lvol_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 	// spdk_add_stat_ext(ch);
 	if (lvs->node_role == NODE_TERTIARY && (!lvs->leader && !lvs->update_in_progress) && !lvs->skip_redirecting ) {
 		if (io_type) {
+			if (vbdev_lvol_resv_lease_rejects(lvs, bdev_io)) {
+				return;
+			}
 			__atomic_add_fetch(&lvs->current_io, 1, __ATOMIC_SEQ_CST);
 			vbdev_redirect_request_to_hublvol(lvol, ch, bdev_io, false);
 			return;
@@ -2398,6 +2450,9 @@ vbdev_lvol_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 	// spdk_add_stat_ext(ch);
 	if (lvs->node_role == NODE_SECONDARY && (!lvs->leader && !lvs->update_in_progress) && !lvs->skip_redirecting ) {
 		if (io_type) {
+			if (vbdev_lvol_resv_lease_rejects(lvs, bdev_io)) {
+				return;
+			}
 			__atomic_add_fetch(&lvs->current_io, 1, __ATOMIC_SEQ_CST);
 			vbdev_redirect_request_to_hublvol(lvol, ch, bdev_io, lvol->hublvol);
 			return;
@@ -2893,6 +2948,12 @@ vbdev_lvol_create_snapshot(struct spdk_lvol *lvol, const char *snapshot_name,
 			   spdk_lvol_op_with_handle_complete cb_fn, void *cb_arg)
 {
 	struct spdk_lvol_with_handle_req *req;
+
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		SPDK_ERRLOG("lvol %s: the reservation lvol cannot be changed\n", lvol->unique_id);
+		cb_fn(cb_arg, NULL, -EPERM);
+		return;
+	}
 
 	req = calloc(1, sizeof(*req));
 	if (req == NULL) {
@@ -3438,6 +3499,12 @@ vbdev_lvol_create_clone(struct spdk_lvol *lvol, const char *clone_name,
 {
 	struct spdk_lvol_with_handle_req *req;
 
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		SPDK_ERRLOG("lvol %s: the reservation lvol cannot be changed\n", lvol->unique_id);
+		cb_fn(cb_arg, NULL, -EPERM);
+		return;
+	}
+
 	req = calloc(1, sizeof(*req));
 	if (req == NULL) {
 		cb_fn(cb_arg, NULL, -ENOMEM);
@@ -3581,6 +3648,12 @@ vbdev_lvol_resize(struct spdk_lvol *lvol, uint64_t sz, spdk_lvol_op_complete cb_
 {
 	struct spdk_lvol_req *req;
 
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		SPDK_ERRLOG("lvol %s: the reservation lvol cannot be changed\n", lvol->unique_id);
+		cb_fn(cb_arg, -EPERM);
+		return;
+	}
+
 	if (lvol == NULL) {
 		SPDK_ERRLOG("lvol does not exist\n");
 		cb_fn(cb_arg, -EINVAL);
@@ -3607,6 +3680,12 @@ void
 vbdev_lvol_resize_register(struct spdk_lvol *lvol, uint64_t sz, spdk_lvol_op_complete cb_fn, void *cb_arg)
 {
 	struct spdk_lvol_req *req;
+
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		SPDK_ERRLOG("lvol %s: the reservation lvol cannot be changed\n", lvol->unique_id);
+		cb_fn(cb_arg, -EPERM);
+		return;
+	}
 
 	if (lvol == NULL) {
 		SPDK_ERRLOG("lvol does not exist\n");
@@ -3649,6 +3728,12 @@ vbdev_lvol_set_read_only(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, vo
 {
 	struct spdk_lvol_req *req;
 
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		SPDK_ERRLOG("lvol %s: the reservation lvol cannot be changed\n", lvol->unique_id);
+		cb_fn(cb_arg, -EPERM);
+		return;
+	}
+
 	if (lvol == NULL) {
 		SPDK_ERRLOG("lvol does not exist\n");
 		cb_fn(cb_arg, -EINVAL);
@@ -3685,7 +3770,6 @@ static vbdev_lvol_resv_changed_cb g_resv_changed_cb;
 static void *g_resv_changed_ctx;
 static vbdev_lvol_resv_exec_cb g_resv_exec_cb;
 static void *g_resv_exec_ctx;
-static struct spdk_poller *g_resv_sync_poller;
 
 /* The generation of an encoded state (lib/nvmf's compact encoding), if buf is one */
 static bool
@@ -3736,13 +3820,11 @@ vbdev_lvol_resv_older(const void *new, size_t new_len, const void *held, size_t 
 }
 
 /*
- * Read the xattr into the lvol's copy. Runs on the lvolstore's thread.
- *
- * Metadata without the xattr keeps the copy: nothing removes the xattr, so its absence
- * is never newer than what this node holds. A follower keeps the state it fetched
- * from the leader in the copy only (the blob it opened is never reparsed), and every
- * metadata reread would otherwise empty it, and the node would stop enforcing the
- * leader's reservations until the leader changed them again.
+ * Migration only: read the xattr an older target stored (nothing writes it any more)
+ * into the lvol's copy, so bdev_lvol_resv_activate carries it into the reservation
+ * lvol. Once the lvolstore's reservation lvol is active the slots are the state, and
+ * the xattr is no longer read. Runs on the lvolstore's thread. Metadata without the
+ * xattr keeps the copy, and an older generation never replaces a newer one.
  */
 static void
 vbdev_lvol_resv_refresh(struct spdk_lvol *lvol)
@@ -3751,7 +3833,7 @@ vbdev_lvol_resv_refresh(struct spdk_lvol *lvol)
 	size_t len = 0;
 	void *copy = NULL;
 
-	if (lvol->blob == NULL ||
+	if (lvol->blob == NULL || vbdev_lvol_resv_lvol_writes_slots(lvol->lvol_store) ||
 	    spdk_blob_get_xattr_value(lvol->blob, VBDEV_LVOL_RESV_XATTR, &value, &len) != 0 ||
 	    len == 0) {
 		return;
@@ -3815,14 +3897,6 @@ vbdev_lvol_on_lvs_refresh(struct spdk_lvol_store *lvs, struct spdk_lvol *lvol, v
 		SPDK_ERRLOG("Cannot refresh the reservation state of lvolstore %s\n", lvs->name);
 		return;
 	}
-	if (lvs->leader) {
-		struct lvol_store_bdev *lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
-
-		/* A new leader starts a new incarnation of the epoch */
-		if (lvs_bdev != NULL) {
-			lvs_bdev->resv_epoch = 0;
-		}
-	}
 	ctx->lvs = lvs;
 	ctx->blob_id = lvol ? lvol->blob_id : SPDK_BLOBID_INVALID;
 	if (spdk_get_thread() == lvs->thread) {
@@ -3836,6 +3910,83 @@ bool
 vbdev_lvol_is_lvol_bdev(struct spdk_bdev *bdev)
 {
 	return bdev != NULL && vbdev_lvol_get_from_bdev(bdev) != NULL;
+}
+
+bool
+vbdev_lvol_resv_state_generation(const void *buf, size_t len, uint64_t *generation)
+{
+	return vbdev_lvol_resv_generation(buf, len, generation);
+}
+
+int
+vbdev_lvol_resv_cache_copy(struct spdk_lvol *lvol, void **buf, size_t *len)
+{
+	int rc = 0;
+
+	pthread_mutex_lock(&g_resv_mutex);
+	if (lvol->resv_cache == NULL) {
+		rc = -ENOENT;
+	} else {
+		*buf = malloc(lvol->resv_cache_len > 0 ? lvol->resv_cache_len : 1);
+		if (*buf == NULL) {
+			rc = -ENOMEM;
+		} else {
+			memcpy(*buf, lvol->resv_cache, lvol->resv_cache_len);
+			*len = lvol->resv_cache_len;
+		}
+	}
+	pthread_mutex_unlock(&g_resv_mutex);
+	return rc;
+}
+
+int
+vbdev_lvol_resv_cache_apply(struct spdk_lvol *lvol, const void *buf, size_t len)
+{
+	uint64_t new_gen, held_gen;
+	void *copy;
+
+	if (!vbdev_lvol_resv_well_formed(buf, len) ||
+	    !vbdev_lvol_resv_generation(buf, len, &new_gen)) {
+		return -EINVAL;
+	}
+	copy = malloc(len);
+	if (copy == NULL) {
+		return -ENOMEM;
+	}
+	memcpy(copy, buf, len);
+	pthread_mutex_lock(&g_resv_mutex);
+	if (lvol->resv_cache != NULL &&
+	    vbdev_lvol_resv_generation(lvol->resv_cache, lvol->resv_cache_len, &held_gen) &&
+	    held_gen >= new_gen) {
+		pthread_mutex_unlock(&g_resv_mutex);
+		free(copy);
+		return 1;
+	}
+	free(lvol->resv_cache);
+	lvol->resv_cache = copy;
+	lvol->resv_cache_len = len;
+	pthread_mutex_unlock(&g_resv_mutex);
+	if (g_resv_changed_cb && lvol->bdev) {
+		g_resv_changed_cb(lvol->bdev, g_resv_changed_ctx);
+	}
+	return 0;
+}
+
+void
+vbdev_lvol_resv_unclaim_bdev(struct spdk_lvol *lvol)
+{
+	if (lvol->bdev != NULL) {
+		spdk_bdev_module_release_bdev(lvol->bdev);
+	}
+}
+
+int
+vbdev_lvol_resv_claim(struct spdk_lvol *lvol)
+{
+	if (lvol->bdev == NULL) {
+		return -ENODEV;
+	}
+	return spdk_bdev_module_claim_bdev(lvol->bdev, NULL, &g_lvol_if);
 }
 
 int
@@ -3873,10 +4024,10 @@ struct vbdev_lvol_resv_put_ctx {
 	/* The lvol's next copy, allocated before anything is committed, so a stored
 	 * state always becomes the copy the next update and every fetch read */
 	void			*cache;
-	/* The xattr before this store, restored if the store fails */
-	void			*prev;
-	size_t			prev_len;
-	bool			had_prev;
+	/* The change takes access away from a host: hold the answer until every other
+	 * node polled it (VBDEV_LVOL_RESV_REMOVAL_WAIT_US) */
+	bool			removal;
+	struct spdk_poller	*removal_wait;
 	size_t			len;
 	uint8_t			buf[];
 };
@@ -3888,7 +4039,6 @@ vbdev_lvol_resv_put_complete(void *arg)
 
 	ctx->cb_fn(ctx->cb_arg, ctx->rc);
 	free(ctx->cache);
-	free(ctx->prev);
 	free(ctx);
 }
 
@@ -3912,104 +4062,100 @@ vbdev_lvol_resv_find(struct spdk_lvol_store *lvs, spdk_blob_id blob_id)
 	return NULL;
 }
 
-/*
- * The leader's epoch: a random incarnation in the high half, so that a restarted or
- * newly elected leader does not repeat a value another node remembers, and a counter
- * in the low half that changes with every stored change. The incarnation comes from
- * the kernel: nothing seeds rand() in the target, so every process would draw the
- * same one.
- */
-static uint32_t
-vbdev_lvol_resv_epoch(struct lvol_store_bdev *lvs_bdev)
-{
-	uint32_t r;
 
-	if (lvs_bdev->resv_epoch == 0) {
-		if (getrandom(&r, sizeof(r), 0) != sizeof(r)) {
-			r = (uint32_t)rand() ^ (uint32_t)spdk_get_ticks();
+
+
+
+
+/*
+ * Whether the change from held to next takes access away from some host: the
+ * reservation's type or holder changes, or a registrant is gone or has another key.
+ * Adding a registrant does not: a node that learns it late reads the slot again
+ * before it rejects that host. Encoding: header rtype at 6, holder index at 7,
+ * num_regs at 8; entries of 32 bytes after the 32-byte header, host uuid at 0, rkey
+ * at 16.
+ */
+static bool
+vbdev_lvol_resv_takes_access(const uint8_t *held, size_t held_len, const uint8_t *next,
+			     size_t next_len)
+{
+	uint16_t held_regs, next_regs, i, j;
+	const uint8_t *he, *ne, *hh = NULL, *nh = NULL;
+
+	if (!vbdev_lvol_resv_well_formed(next, next_len)) {
+		return true;
+	}
+	next_regs = from_le16(next + 8);
+	if (next[7] != VBDEV_LVOL_RESV_ENC_NO_HOLDER) {
+		nh = next + 32 + (size_t)next[7] * 32;
+	}
+	if (held == NULL || !vbdev_lvol_resv_well_formed(held, held_len)) {
+		/* The first state: only a reservation restricts anyone */
+		return next[6] != 0;
+	}
+	held_regs = from_le16(held + 8);
+	if (held[7] != VBDEV_LVOL_RESV_ENC_NO_HOLDER) {
+		hh = held + 32 + (size_t)held[7] * 32;
+	}
+	if (held[6] != next[6] || (hh == NULL) != (nh == NULL) ||
+	    (hh != NULL && memcmp(hh, nh, 16) != 0)) {
+		return true;
+	}
+	for (i = 0; i < held_regs; i++) {
+		he = held + 32 + (size_t)i * 32;
+		for (j = 0; j < next_regs; j++) {
+			ne = next + 32 + (size_t)j * 32;
+			if (memcmp(he, ne, 16) == 0) {
+				break;
+			}
 		}
-		lvs_bdev->resv_epoch = ((r & 0x7fff) + 1) << 16;
+		if (j == next_regs || memcmp(he + 16, ne + 16, 8) != 0) {
+			return true;
+		}
 	}
-	return lvs_bdev->resv_epoch;
+	return false;
 }
 
-static void
-vbdev_lvol_resv_epoch_bump(struct lvol_store_bdev *lvs_bdev)
-{
-	uint32_t epoch;
-
-	if (lvs_bdev == NULL) {
-		return;
-	}
-	epoch = vbdev_lvol_resv_epoch(lvs_bdev);
-	lvs_bdev->resv_epoch = (epoch & 0xffff0000u) | ((epoch + 1) & 0xffffu);
-}
-
-static void
-vbdev_lvol_resv_put_restored(void *arg, int rc)
+static int
+vbdev_lvol_resv_removal_waited(void *arg)
 {
 	struct vbdev_lvol_resv_put_ctx *ctx = arg;
 
-	if (rc != 0) {
-		SPDK_ERRLOG("Restoring the reservation state of a failed store failed: %s\n",
-			    spdk_strerror(-rc));
-	}
-	vbdev_lvol_resv_put_finish(ctx, ctx->rc);
+	spdk_poller_unregister(&ctx->removal_wait);
+	vbdev_lvol_resv_put_finish(ctx, 0);
+	return SPDK_POLLER_BUSY;
 }
 
-/*
- * A store whose sync failed leaves its value in the blob's dirty metadata, which the
- * next sync of the blob for any reason would persist, though the namespace rolled the
- * change back. The previous value, or its absence, goes back and is synced, so the
- * metadata on disk and in memory is the state the namespace holds.
- */
+/* The slot and block 0 are on storage: the state becomes the copy */
 static void
-vbdev_lvol_resv_put_restore(struct vbdev_lvol_resv_put_ctx *ctx, struct spdk_lvol *lvol, int rc)
-{
-	int rrc;
-
-	ctx->rc = rc;
-	if (lvol == NULL || lvol->blob == NULL) {
-		vbdev_lvol_resv_put_finish(ctx, rc);
-		return;
-	}
-	if (ctx->had_prev) {
-		rrc = spdk_blob_set_xattr(lvol->blob, VBDEV_LVOL_RESV_XATTR, ctx->prev,
-					  (uint16_t)ctx->prev_len);
-	} else {
-		rrc = spdk_blob_remove_xattr(lvol->blob, VBDEV_LVOL_RESV_XATTR);
-	}
-	if (rrc != 0 && rrc != -ENOENT) {
-		SPDK_ERRLOG("Cannot restore the reservation state of lvol %s: %s\n", lvol->unique_id,
-			    spdk_strerror(-rrc));
-		vbdev_lvol_resv_put_finish(ctx, rc);
-		return;
-	}
-	spdk_blob_sync_md(lvol->blob, true, vbdev_lvol_resv_put_restored, ctx);
-}
-
-static void
-vbdev_lvol_resv_put_synced(void *arg, int rc)
+vbdev_lvol_resv_put_slot_done(void *arg, int rc)
 {
 	struct vbdev_lvol_resv_put_ctx *ctx = arg;
-	struct spdk_lvol *lvol = vbdev_lvol_resv_find(ctx->lvs, ctx->blob_id);
+	struct spdk_lvol *lvol;
 
 	if (rc != 0) {
-		vbdev_lvol_resv_put_restore(ctx, lvol, rc);
+		/* Not even looked up: the lvolstore may be gone (-ENODEV) */
+		vbdev_lvol_resv_put_finish(ctx, rc);
 		return;
 	}
+	lvol = vbdev_lvol_resv_find(ctx->lvs, ctx->blob_id);
 	if (lvol != NULL) {
-		/* The stored state becomes the copy without another allocation that could
-		 * fail and leave the copy a generation behind what is committed */
 		pthread_mutex_lock(&g_resv_mutex);
 		free(lvol->resv_cache);
 		lvol->resv_cache = ctx->cache;
 		lvol->resv_cache_len = ctx->len;
 		ctx->cache = NULL;
 		pthread_mutex_unlock(&g_resv_mutex);
-		vbdev_lvol_resv_epoch_bump(vbdev_get_lvs_bdev_by_lvs(ctx->lvs));
 	}
-	vbdev_lvol_resv_put_finish(ctx, rc);
+	if (ctx->removal) {
+		ctx->removal_wait = SPDK_POLLER_REGISTER(vbdev_lvol_resv_removal_waited, ctx,
+				    VBDEV_LVOL_RESV_REMOVAL_WAIT_US);
+		if (ctx->removal_wait != NULL) {
+			return;
+		}
+		SPDK_ERRLOG("Cannot hold the answer to a reservation removal; answering now\n");
+	}
+	vbdev_lvol_resv_put_finish(ctx, 0);
 }
 
 static void
@@ -4017,9 +4163,6 @@ vbdev_lvol_resv_put_msg(void *arg)
 {
 	struct vbdev_lvol_resv_put_ctx *ctx = arg;
 	struct spdk_lvol *lvol = vbdev_lvol_resv_find(ctx->lvs, ctx->blob_id);
-	const void *prev;
-	size_t prev_len;
-	int rc;
 
 	if (lvol == NULL || lvol->blob == NULL) {
 		vbdev_lvol_resv_put_finish(ctx, -ENODEV);
@@ -4030,22 +4173,20 @@ vbdev_lvol_resv_put_msg(void *arg)
 		vbdev_lvol_resv_put_finish(ctx, -EPERM);
 		return;
 	}
-	if (spdk_blob_get_xattr_value(lvol->blob, VBDEV_LVOL_RESV_XATTR, &prev, &prev_len) == 0) {
-		ctx->prev = malloc(prev_len > 0 ? prev_len : 1);
-		if (ctx->prev == NULL) {
-			vbdev_lvol_resv_put_finish(ctx, -ENOMEM);
-			return;
-		}
-		memcpy(ctx->prev, prev, prev_len);
-		ctx->prev_len = prev_len;
-		ctx->had_prev = true;
-	}
-	rc = spdk_blob_set_xattr(lvol->blob, VBDEV_LVOL_RESV_XATTR, ctx->buf, (uint16_t)ctx->len);
-	if (rc != 0) {
-		vbdev_lvol_resv_put_finish(ctx, rc);
+	if (!vbdev_lvol_resv_lvol_writes_slots(ctx->lvs) || lvol->map_id == 0) {
+		/* Reservation state is kept only in an active reservation lvol: a change no
+		 * other node could learn is refused rather than held here alone */
+		SPDK_ERRLOG("Lvolstore %s: no active reservation lvol; reservation change on lvol "
+			    "%s refused\n", ctx->lvs->name, lvol->unique_id);
+		vbdev_lvol_resv_put_finish(ctx, -ENODEV);
 		return;
 	}
-	spdk_blob_sync_md(lvol->blob, true, vbdev_lvol_resv_put_synced, ctx);
+	pthread_mutex_lock(&g_resv_mutex);
+	ctx->removal = vbdev_lvol_resv_takes_access(lvol->resv_cache, lvol->resv_cache_len,
+			ctx->buf, ctx->len);
+	pthread_mutex_unlock(&g_resv_mutex);
+	/* The reservation lvol keeps it: the slot, then block 0 */
+	vbdev_lvol_resv_lvol_write(lvol, ctx->buf, ctx->len, vbdev_lvol_resv_put_slot_done, ctx);
 }
 
 void
@@ -4112,46 +4253,6 @@ vbdev_lvol_resv_is_leader(struct spdk_bdev *bdev)
 	return lvol != NULL && lvol->leader;
 }
 
-int
-vbdev_lvol_resv_install(struct spdk_bdev *bdev, const void *buf, size_t len)
-{
-	struct spdk_lvol *lvol = vbdev_lvol_get_from_bdev(bdev);
-	uint64_t generation, held;
-	void *copy;
-
-	if (lvol == NULL) {
-		return -ENODEV;
-	}
-	if (lvol->leader) {
-		return -EPERM;
-	}
-	if (!vbdev_lvol_resv_well_formed(buf, len) ||
-	    !vbdev_lvol_resv_generation(buf, len, &generation)) {
-		return -EINVAL;
-	}
-	copy = malloc(len);
-	if (copy == NULL) {
-		return -ENOMEM;
-	}
-	memcpy(copy, buf, len);
-
-	pthread_mutex_lock(&g_resv_mutex);
-	if (vbdev_lvol_resv_generation(lvol->resv_cache, lvol->resv_cache_len, &held) &&
-	    generation <= held) {
-		pthread_mutex_unlock(&g_resv_mutex);
-		free(copy);
-		return 0;
-	}
-	free(lvol->resv_cache);
-	lvol->resv_cache = copy;
-	lvol->resv_cache_len = len;
-	pthread_mutex_unlock(&g_resv_mutex);
-
-	if (g_resv_changed_cb && lvol->bdev) {
-		g_resv_changed_cb(lvol->bdev, g_resv_changed_ctx);
-	}
-	return 1;
-}
 
 /* Copy between a passthrough command's data and a buffer. Only NVME_IOV_MD carries
  * its data in iovs; NVME_IO carries it in buf, and a recycled bdev_io keeps the iovs
@@ -4225,16 +4326,13 @@ vbdev_lvol_hub_resv_request(struct spdk_lvol *hub, struct spdk_bdev_io *bdev_io)
 	uint16_t id = cmd->cdw10 & 0xffff;
 	struct spdk_lvol *org;
 	struct vbdev_lvol_hub_resv_exec *ctx;
-	struct lvol_store_bdev *lvs_bdev;
-	uint8_t state[VBDEV_LVOL_HUB_RESV_FETCH_LEN];
-	size_t len;
 
 	if (!hub->hublvol) {
 		vbdev_lvol_hub_resv_complete(bdev_io, 0, SPDK_NVME_SC_INVALID_OPCODE);
 		return;
 	}
 	if (!lvs->leader) {
-		/* Only the leader answers for the state; the asking node polls again */
+		/* Only the leader executes; the asking node answers not ready */
 		vbdev_lvol_hub_resv_complete(bdev_io, 0, SPDK_NVME_SC_NAMESPACE_NOT_READY);
 		return;
 	}
@@ -4245,28 +4343,6 @@ vbdev_lvol_hub_resv_request(struct spdk_lvol *hub, struct spdk_bdev_io *bdev_io)
 	}
 
 	switch (cmd->opc) {
-	case VBDEV_LVOL_HUB_OPC_RESV_EPOCH:
-		lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
-		vbdev_lvol_hub_resv_complete(bdev_io, lvs_bdev ? vbdev_lvol_resv_epoch(lvs_bdev) : 0,
-					     SPDK_NVME_SC_SUCCESS);
-		return;
-	case VBDEV_LVOL_HUB_OPC_RESV_FETCH:
-		pthread_mutex_lock(&g_resv_mutex);
-		len = org->resv_cache ? org->resv_cache_len : 0;
-		if (len > sizeof(state) || len > vbdev_lvol_hub_io_len(bdev_io)) {
-			pthread_mutex_unlock(&g_resv_mutex);
-			vbdev_lvol_hub_resv_complete(bdev_io, 0, SPDK_NVME_SC_INVALID_FIELD);
-			return;
-		}
-		if (len > 0) {
-			memcpy(state, org->resv_cache, len);
-		}
-		pthread_mutex_unlock(&g_resv_mutex);
-		if (len > 0) {
-			vbdev_lvol_hub_io_copy(bdev_io, state, len, true);
-		}
-		vbdev_lvol_hub_resv_complete(bdev_io, (uint32_t)len, SPDK_NVME_SC_SUCCESS);
-		return;
 	case VBDEV_LVOL_HUB_OPC_RESV_EXEC:
 		if (g_resv_exec_cb == NULL || org->bdev == NULL) {
 			vbdev_lvol_hub_resv_complete(bdev_io, 0, SPDK_NVME_SC_INVALID_OPCODE);
@@ -4301,7 +4377,7 @@ vbdev_lvol_hub_resv_request(struct spdk_lvol *hub, struct spdk_bdev_io *bdev_io)
 
 /* What a node that is not the leader keeps to ask the leader over the hub: the I/O
  * channel on the hub's descriptor, the thread it was got on and is given back on,
- * the commands in flight on it, and the poll in progress. It is allocated apart from
+ * and the forwarded commands in flight on it. It is allocated apart from
  * its lvol_store_bdev so that a command completing after the lvolstore went away
  * finds lvs_bdev NULL instead of freed memory, and it is freed once nothing holds it.
  *
@@ -4316,50 +4392,8 @@ struct vbdev_lvol_resv_hub {
 	uint32_t		inflight;
 	bool			release;	/* give ch back once nothing is in flight */
 	bool			detach_pending;	/* the lvolstore went away on another thread */
-
-	uint32_t		epoch_seen;
-	bool			epoch_valid;
-	bool			sync_busy;
-	bool			fetch_failed;
-	uint32_t		fetch_pending;
-
-	/* A hub that keeps failing is asked less often: fail_streak sync rounds in a row
-	 * failed, and skip_polls polls pass before the next ask. */
-	uint32_t		fail_streak;
-	uint32_t		skip_polls;
 };
 
-/* How a sync round with the leader ended. The first failure is retried on the next
- * poll and each further one doubles the polls skipped, up to
- * VBDEV_LVOL_RESV_SYNC_MAX_SKIP, so a leader that cannot answer is not asked every
- * 200 ms; the state of the streak is logged when it starts and when it ends, not on
- * every poll. */
-static void
-vbdev_lvol_resv_sync_round_done(struct vbdev_lvol_resv_hub *hub, bool ok)
-{
-	const char *lvs = hub->lvs_bdev != NULL && hub->lvs_bdev->lvs != NULL ?
-			  hub->lvs_bdev->lvs->name : "?";
-	uint32_t shift;
-
-	if (ok) {
-		if (hub->fail_streak > 0) {
-			SPDK_NOTICELOG("Lvolstore %s: reservation sync with the leader works again "
-				       "after %u failed rounds\n", lvs, hub->fail_streak);
-		}
-		hub->fail_streak = 0;
-		hub->skip_polls = 0;
-		return;
-	}
-	if (hub->fail_streak == 0) {
-		SPDK_NOTICELOG("Lvolstore %s: reservation sync with the leader failed; asking "
-			       "less often until it answers\n", lvs);
-	}
-	if (hub->fail_streak < UINT32_MAX) {
-		hub->fail_streak++;
-	}
-	shift = spdk_min(hub->fail_streak - 1, 16u);
-	hub->skip_polls = spdk_min((1u << shift) - 1, (uint32_t)VBDEV_LVOL_RESV_SYNC_MAX_SKIP);
-}
 
 static struct vbdev_lvol_resv_hub *
 vbdev_lvol_resv_hub_of(struct lvol_store_bdev *lvs_bdev)
@@ -4454,6 +4488,39 @@ vbdev_lvol_on_hub_close(struct spdk_lvol_store *lvs, void *ctx)
 		return;
 	}
 	spdk_thread_send_msg(lvs->thread, vbdev_lvol_resv_hub_release_msg, lvs_bdev);
+}
+
+/*
+ * A non-leader gets a hub channel when it first forwards a reservation command, and
+ * holds it for the next one. It gives it back when the hub it was got on is no longer
+ * the one to use: the hub is not connected or was replaced, or this node became the
+ * leader and forwards nothing. bdev_nvme cannot delete a hub path while a channel on it
+ * is held, and a node restart then aborts on the secondary. The hub-close callback
+ * covers a close; this covers the rest. It sends nothing over the hub.
+ */
+#define VBDEV_LVOL_RESV_HUB_KEEP_US	(200 * 1000)
+static struct spdk_poller *g_resv_hub_keeper;
+
+static int
+vbdev_lvol_resv_hub_keep(void *arg)
+{
+	struct lvol_store_bdev *lvs_bdev;
+	struct vbdev_lvol_resv_hub *hub;
+	struct spdk_lvol_store *lvs;
+
+	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
+		hub = lvs_bdev->resv_hub;
+		lvs = lvs_bdev->lvs;
+		/* An lvolstore being removed may have its lvs freed already */
+		if (lvs == NULL || lvs_bdev->resv_detached || hub == NULL || hub->ch == NULL) {
+			continue;
+		}
+		if (lvs->leader || lvs->hub_dev.state != HUBLVOL_CONNECTED ||
+		    lvs->hub_dev.desc != hub->desc) {
+			spdk_thread_send_msg(lvs->thread, vbdev_lvol_resv_hub_release_msg, lvs_bdev);
+		}
+	}
+	return SPDK_POLLER_IDLE;
 }
 
 static void
@@ -4573,14 +4640,6 @@ vbdev_lvol_resv_lvs_known(struct lvol_store_bdev *lvs_bdev)
 	return false;
 }
 
-struct vbdev_lvol_resv_fetch {
-	struct vbdev_lvol_resv_hub	*hub;
-	spdk_blob_id		blob_id;
-	uint8_t			*buf;
-	/* Set for the fetch that follows a forwarded command */
-	struct vbdev_lvol_resv_fwd	*fwd;
-};
-
 struct vbdev_lvol_resv_fwd {
 	struct lvol_store_bdev		*lvs_bdev;
 	struct vbdev_lvol_resv_hub	*hub;	/* set once the exec is on the hub */
@@ -4593,245 +4652,16 @@ struct vbdev_lvol_resv_fwd {
 	int				rc;
 	uint8_t				sct;
 	uint8_t				sc;
-	uint8_t				fetches;
 };
 
 static void vbdev_lvol_resv_forward_finish(struct vbdev_lvol_resv_fwd *fwd, int rc);
-static int vbdev_lvol_resv_fetch(struct lvol_store_bdev *lvs_bdev, struct spdk_lvol *lvol,
-				 struct vbdev_lvol_resv_fwd *fwd);
 
-/*
- * After a forwarded command, the state the leader left has to be installed before the
- * host hears the answer. A fetch that fails, or whose state cannot be installed, is
- * asked again; a forward whose state never arrives fails.
- */
-static void
-vbdev_lvol_resv_forward_fetched(struct vbdev_lvol_resv_fwd *fwd,
-				struct lvol_store_bdev *lvs_bdev, struct spdk_lvol *lvol,
-				bool installed)
-{
-	if (lvs_bdev == NULL) {
-		vbdev_lvol_resv_forward_finish(fwd, -ENODEV);
-	} else if (installed) {
-		vbdev_lvol_resv_forward_finish(fwd, 0);
-	} else if (lvol == NULL) {
-		vbdev_lvol_resv_forward_finish(fwd, -ENODEV);
-	} else if (++fwd->fetches >= VBDEV_LVOL_RESV_FWD_FETCHES ||
-		   vbdev_lvol_resv_fetch(lvs_bdev, lvol, fwd) != 0) {
-		SPDK_ERRLOG("The state a forwarded reservation command left could not be fetched\n");
-		vbdev_lvol_resv_forward_finish(fwd, -EIO);
-	}
-}
 
-static void
-vbdev_lvol_resv_fetch_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
-{
-	struct vbdev_lvol_resv_fetch *f = cb_arg;
-	struct vbdev_lvol_resv_hub *hub = f->hub;
-	struct lvol_store_bdev *lvs_bdev = hub->lvs_bdev;
-	struct spdk_lvol *lvol = NULL;
-	uint32_t len;
-	uint8_t sct, sc;
-	bool ok = vbdev_lvol_resv_hub_status(bdev_io, &len, &sct, &sc);
-	bool installed = false;
-	int rc;
 
-	if (lvs_bdev != NULL) {
-		lvol = vbdev_lvol_resv_find(lvs_bdev->lvs, f->blob_id);
-	}
-	if (ok && len == 0) {
-		/* The leader holds no state for the lvol: there is nothing to enforce */
-		installed = true;
-	} else if (ok && len <= VBDEV_LVOL_HUB_RESV_FETCH_LEN && lvol != NULL &&
-		   lvol->bdev != NULL) {
-		/* An older state than the one held is not installed, and need not be; a
-		 * node that became the leader meanwhile holds the stored state itself */
-		rc = vbdev_lvol_resv_install(lvol->bdev, f->buf, len);
-		installed = rc >= 0 || rc == -EPERM;
-	}
 
-	if (f->fwd != NULL) {
-		vbdev_lvol_resv_forward_fetched(f->fwd, lvs_bdev, lvol, installed);
-	} else {
-		/* A state that arrived but could not be installed fails the round like a
-		 * fetch that failed: otherwise the epoch is taken as seen and the state is
-		 * never asked for again while the leader's epoch stays the same. */
-		if (!ok || (!installed && lvol != NULL && lvol->bdev != NULL)) {
-			hub->fetch_failed = true;
-		}
-		assert(hub->fetch_pending > 0);
-		if (--hub->fetch_pending == 0) {
-			if (!hub->fetch_failed) {
-				hub->epoch_valid = true;
-			}
-			hub->sync_busy = false;
-			vbdev_lvol_resv_sync_round_done(hub, !hub->fetch_failed);
-		}
-	}
-	spdk_dma_free(f->buf);
-	free(f);
-}
 
-static int
-vbdev_lvol_resv_fetch(struct lvol_store_bdev *lvs_bdev, struct spdk_lvol *lvol,
-		      struct vbdev_lvol_resv_fwd *fwd)
-{
-	struct vbdev_lvol_resv_fetch *f;
-	int rc;
 
-	f = calloc(1, sizeof(*f));
-	if (f == NULL) {
-		return -ENOMEM;
-	}
-	f->buf = spdk_dma_zmalloc(VBDEV_LVOL_HUB_RESV_FETCH_LEN, 0x1000, NULL);
-	if (f->buf == NULL) {
-		free(f);
-		return -ENOMEM;
-	}
-	f->hub = vbdev_lvol_resv_hub_of(lvs_bdev);
-	if (f->hub == NULL) {
-		spdk_dma_free(f->buf);
-		free(f);
-		return -ENOMEM;
-	}
-	f->blob_id = lvol->blob_id;
-	f->fwd = fwd;
-	rc = vbdev_lvol_resv_hub_cmd(lvs_bdev, VBDEV_LVOL_HUB_OPC_RESV_FETCH, lvol->map_id, f->buf,
-				     VBDEV_LVOL_HUB_RESV_FETCH_LEN, vbdev_lvol_resv_fetch_done, f);
-	if (rc != 0) {
-		spdk_dma_free(f->buf);
-		free(f);
-	}
-	return rc;
-}
 
-static void
-vbdev_lvol_resv_epoch_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
-{
-	struct vbdev_lvol_resv_hub *hub = cb_arg;
-	struct lvol_store_bdev *lvs_bdev = hub->lvs_bdev;
-	struct spdk_lvol *lvol;
-	uint32_t epoch;
-	uint8_t sct, sc;
-
-	if (!vbdev_lvol_resv_hub_status(bdev_io, &epoch, &sct, &sc) || lvs_bdev == NULL) {
-		hub->sync_busy = false;
-		if (lvs_bdev != NULL) {
-			vbdev_lvol_resv_sync_round_done(hub, false);
-		}
-		return;
-	}
-	if (hub->epoch_valid && epoch == hub->epoch_seen && !hub->fetch_failed) {
-		hub->sync_busy = false;
-		vbdev_lvol_resv_sync_round_done(hub, true);
-		return;
-	}
-
-	/* The leader stored a change, or this node has not fetched since it started
-	 * asking: fetch every lvol's state, keeping only what is newer */
-	hub->epoch_seen = epoch;
-	hub->epoch_valid = false;
-	hub->fetch_failed = false;
-	hub->fetch_pending = 1;	/* held until every fetch is issued */
-	TAILQ_FOREACH(lvol, &lvs_bdev->lvs->lvols, link) {
-		if (lvol->map_id == 0 || lvol->bdev == NULL || lvol->hublvol) {
-			continue;
-		}
-		hub->fetch_pending++;
-		if (vbdev_lvol_resv_fetch(lvs_bdev, lvol, NULL) != 0) {
-			hub->fetch_pending--;
-			hub->fetch_failed = true;
-		}
-	}
-	if (--hub->fetch_pending == 0) {
-		hub->epoch_valid = !hub->fetch_failed;
-		hub->sync_busy = false;
-		vbdev_lvol_resv_sync_round_done(hub, !hub->fetch_failed);
-	}
-}
-
-/* One poll of a node that is not the leader: ask the leader's epoch over the hub,
- * and fetch the lvols' state when it changed. Runs on the lvolstore's thread. */
-static void
-vbdev_lvol_resv_sync_lvs(struct lvol_store_bdev *lvs_bdev)
-{
-	struct spdk_lvol_store *lvs = lvs_bdev->lvs;
-	struct spdk_lvol *lvol;
-	uint16_t map_id = 0;
-
-	struct vbdev_lvol_resv_hub *hub;
-
-	if (lvs == NULL || lvs->leader) {
-		return;
-	}
-	hub = vbdev_lvol_resv_hub_of(lvs_bdev);
-	if (hub == NULL || hub->sync_busy) {
-		return;
-	}
-	if (hub->skip_polls > 0) {
-		hub->skip_polls--;
-		return;
-	}
-	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
-		if (lvol->map_id != 0 && !lvol->hublvol) {
-			map_id = lvol->map_id;
-			break;
-		}
-	}
-	if (map_id == 0) {
-		return;
-	}
-	hub->sync_busy = true;
-	if (vbdev_lvol_resv_hub_cmd(lvs_bdev, VBDEV_LVOL_HUB_OPC_RESV_EPOCH, map_id, NULL, 0,
-				    vbdev_lvol_resv_epoch_done, hub) != 0) {
-		hub->sync_busy = false;
-		vbdev_lvol_resv_sync_round_done(hub, false);
-	}
-}
-
-static void
-vbdev_lvol_resv_sync_msg(void *arg)
-{
-	struct lvol_store_bdev *lvs_bdev = arg;
-
-	/* The lvolstore may have been unloaded while the message was queued */
-	if (vbdev_lvol_resv_lvs_known(lvs_bdev)) {
-		vbdev_lvol_resv_sync_lvs(lvs_bdev);
-	}
-}
-
-static int
-vbdev_lvol_resv_sync_poll(void *arg)
-{
-	struct lvol_store_bdev *lvs_bdev;
-
-	if (g_resv_changed_cb == NULL) {
-		return SPDK_POLLER_IDLE;
-	}
-	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
-		struct vbdev_lvol_resv_hub *hub = lvs_bdev->resv_hub;
-
-		/* An lvolstore being removed may have its lvs freed already */
-		if (lvs_bdev->lvs == NULL || lvs_bdev->resv_detached) {
-			continue;
-		}
-		/* A channel on a hub that is gone or replaced goes back, as does one this
-		 * node kept from before it became the leader, which asks no one */
-		if (hub != NULL && hub->ch != NULL &&
-		    (lvs_bdev->lvs->leader || lvs_bdev->lvs->hub_dev.state != HUBLVOL_CONNECTED ||
-		     lvs_bdev->lvs->hub_dev.desc != hub->desc)) {
-			spdk_thread_send_msg(lvs_bdev->lvs->thread, vbdev_lvol_resv_hub_release_msg,
-					     lvs_bdev);
-			continue;
-		}
-		if (lvs_bdev->lvs->leader || (hub != NULL && hub->sync_busy) ||
-		    lvs_bdev->lvs->hub_dev.state != HUBLVOL_CONNECTED) {
-			continue;
-		}
-		spdk_thread_send_msg(lvs_bdev->lvs->thread, vbdev_lvol_resv_sync_msg, lvs_bdev);
-	}
-	return SPDK_POLLER_BUSY;
-}
 
 static void
 vbdev_lvol_resv_forward_complete(void *arg)
@@ -4848,6 +4678,14 @@ vbdev_lvol_resv_forward_finish(struct vbdev_lvol_resv_fwd *fwd, int rc)
 {
 	fwd->rc = rc;
 	spdk_thread_send_msg(fwd->thread, vbdev_lvol_resv_forward_complete, fwd);
+}
+
+static void
+vbdev_lvol_resv_forward_slot_read(void *cb_arg, int rc)
+{
+	struct vbdev_lvol_resv_fwd *fwd = cb_arg;
+
+	vbdev_lvol_resv_forward_finish(fwd, rc != 0 ? -EIO : 0);
 }
 
 static void
@@ -4869,8 +4707,45 @@ vbdev_lvol_resv_exec_sent(struct spdk_bdev_io *bdev_io, bool success, void *cb_a
 	lvol = vbdev_lvol_resv_find(lvs_bdev->lvs, fwd->blob_id);
 	if (lvol == NULL) {
 		vbdev_lvol_resv_forward_finish(fwd, -ENODEV);
-	} else if (vbdev_lvol_resv_fetch(lvs_bdev, lvol, fwd) != 0) {
+	} else if (vbdev_lvol_resv_lvol_polling(lvs_bdev->lvs)) {
+		/* The leader wrote the slot before it answered: read it from storage */
+		vbdev_lvol_resv_lvol_read_into_cache(lvol, vbdev_lvol_resv_forward_slot_read, fwd);
+	} else {
+		/* This node does not poll the reservation lvol: it cannot learn the state the
+		 * leader left, and does not answer with what it does not enforce */
 		vbdev_lvol_resv_forward_finish(fwd, -EIO);
+	}
+}
+
+/*
+ * A reservation command reached this non-leader and the leader cannot be reached:
+ * the hub is gone. Leadership moves only when IO reaches a non-leader, and a host
+ * that fences others (a standby pNFS MDS) sends no data IO before its Register and
+ * Preempt succeed, so without this the command is forwarded to a dead leader until
+ * that node returns. A reservation command changes state the leader writes, so it
+ * starts the takeover the way a write does. The host gets a retryable status, and
+ * its retry runs here once this node leads.
+ *
+ * In redirect mode (a secondary or tertiary whose failover op has not run) the hub is
+ * expected back, and the takeover functions refuse; so do they after a two-node fence
+ * and past the takeover retry limit.
+ */
+static void
+vbdev_lvol_resv_start_takeover(struct spdk_lvol_store *lvs, struct spdk_lvol *lvol)
+{
+	if (lvol->leader) {
+		return;
+	}
+	if (lvs->node_role != NODE_PRIMARY && !lvs->skip_redirecting) {
+		return;
+	}
+	SPDK_NOTICELOG("Lvolstore %s: the leader cannot be reached for a reservation command "
+		       "on blob %" PRIu64 ", starting the takeover\n", lvs->name, lvol->blob_id);
+	if (!lvs->leader && !lvs->update_in_progress) {
+		spdk_lvs_check_active_process(lvs, lvol, SPDK_BDEV_IO_TYPE_WRITE);
+	}
+	if (!lvol->update_in_progress) {
+		spdk_lvol_update_on_failover(lvs, lvol, true);
 	}
 }
 
@@ -4878,6 +4753,7 @@ static void
 vbdev_lvol_resv_forward_msg(void *arg)
 {
 	struct vbdev_lvol_resv_fwd *fwd = arg;
+	struct spdk_lvol *lvol;
 	int rc;
 
 	if (!vbdev_lvol_resv_lvs_known(fwd->lvs_bdev)) {
@@ -4888,6 +4764,12 @@ vbdev_lvol_resv_forward_msg(void *arg)
 	rc = vbdev_lvol_resv_hub_cmd(fwd->lvs_bdev, VBDEV_LVOL_HUB_OPC_RESV_EXEC, fwd->map_id,
 				     fwd->buf, 512, vbdev_lvol_resv_exec_sent, fwd);
 	if (rc != 0) {
+		if (rc == -ENOTCONN) {
+			lvol = vbdev_lvol_resv_find(fwd->lvs_bdev->lvs, fwd->blob_id);
+			if (lvol != NULL) {
+				vbdev_lvol_resv_start_takeover(fwd->lvs_bdev->lvs, lvol);
+			}
+		}
 		vbdev_lvol_resv_forward_finish(fwd, rc);
 	}
 }
@@ -4930,9 +4812,9 @@ vbdev_lvs_init(void)
 {
 	spdk_lvs_set_refresh_cb(vbdev_lvol_on_lvs_refresh, NULL);
 	spdk_lvs_set_hub_close_cb(vbdev_lvol_on_hub_close, NULL);
-	if (g_resv_sync_poller == NULL) {
-		g_resv_sync_poller = SPDK_POLLER_REGISTER(vbdev_lvol_resv_sync_poll, NULL,
-				     VBDEV_LVOL_RESV_SYNC_PERIOD_US);
+	if (g_resv_hub_keeper == NULL) {
+		g_resv_hub_keeper = SPDK_POLLER_REGISTER(vbdev_lvol_resv_hub_keep, NULL,
+				    VBDEV_LVOL_RESV_HUB_KEEP_US);
 	}
 	return 0;
 }
@@ -4977,8 +4859,17 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
 static void
 vbdev_lvs_fini_start(void)
 {
+	struct lvol_store_bdev *lvs_bdev;
+
 	g_shutdown_started = true;
-	spdk_poller_unregister(&g_resv_sync_poller);
+	spdk_poller_unregister(&g_resv_hub_keeper);
+	/* A claimed bdev is unregistered last, with a warning: give the reservation
+	 * lvols' claims back so shutdown runs top-down as usual */
+	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
+		if (lvs_bdev->lvs != NULL && !lvs_bdev->resv_detached) {
+			vbdev_lvol_resv_lvol_unclaim(lvs_bdev->lvs);
+		}
+	}
 
 	vbdev_lvs_fini_start_iter(vbdev_lvol_store_first());
 }
@@ -5043,6 +4934,16 @@ _vbdev_lvs_examine_finish(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno)
 		goto end;
 	}
 
+	/* The reservation lvol is found by its marker */
+	if (vbdev_lvol_resv_lvol_is_marked(lvol)) {
+		int rc = vbdev_lvol_resv_lvol_attach(lvol);
+
+		if (rc != 0) {
+			SPDK_ERRLOG("Lvolstore %s: cannot attach the reservation lvol %s: %s\n",
+				    lvs->name, lvol->unique_id, spdk_strerror(-rc));
+		}
+	}
+
 	lvs->lvols_opened++;
 	SPDK_INFOLOG(vbdev_lvol, "Opening lvol %s succeeded\n", lvol->unique_id);
 
@@ -5056,6 +4957,8 @@ end:
 	}
 	if (lvs->lvols_opened >= lvs->lvol_count) {
 		SPDK_NOTICELOG("Opening lvols finished\n");
+		/* An active reservation lvol: every lvol's state from its slot */
+		vbdev_lvol_resv_lvol_load(lvs);
 		_vbdev_lvs_examine_done(req, 0);
 	}
 }
