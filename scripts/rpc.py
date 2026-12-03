@@ -2324,6 +2324,29 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
     p.add_argument('-O', '--operation', help=("Operation to perform. Valid values: 'migrate' (metadata only), 'replicate' (metadata + data)"), choices=['migrate', 'replicate'], required=True)
     p.set_defaults(func=bdev_lvol_transfer)
     
+    def bdev_lvol_sync_replication_start(args):
+        print_json(rpc.lvol.bdev_lvol_sync_replication_start(args.client,
+                                                             lvol_name=args.lvol_name,
+                                                             remote_bdev=args.remote_bdev,
+                                                             lvol_id=args.lvol_id))
+
+    p = subparsers.add_parser('bdev_lvol_sync_replication_start',
+                              help='Mirror the writes of an lvol to a remote bdev (measurement harness)')
+    p.add_argument('-n', '--lvol-name', help='source lvol bdev name', required=True)
+    p.add_argument('-r', '--remote-bdev', help='target lvol bdev (namespace mode) or target hublvol bdev '
+                   '(hublvol mode, with --lvol-id)', required=True)
+    p.add_argument('--lvol-id', help='hublvol mode: map id of the target lvol (1..65534)', type=int)
+    p.set_defaults(func=bdev_lvol_sync_replication_start)
+
+    def bdev_lvol_sync_replication_stop(args):
+        print_json(rpc.lvol.bdev_lvol_sync_replication_stop(args.client,
+                                                            lvol_name=args.lvol_name))
+
+    p = subparsers.add_parser('bdev_lvol_sync_replication_stop',
+                              help='Stop mirroring an lvol; answers when its mirrored writes have completed')
+    p.add_argument('-n', '--lvol-name', help='source lvol bdev name', required=True)
+    p.set_defaults(func=bdev_lvol_sync_replication_stop)
+
     def bdev_lvol_transfer_stat(args):
         print_json(rpc.lvol.bdev_lvol_transfer_stat(args.client,
                                                lvol_name=args.lvol_name))

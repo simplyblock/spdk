@@ -4345,6 +4345,125 @@ cleanup:
 
 SPDK_RPC_REGISTER("bdev_lvol_transfer", rpc_bdev_lvol_transfer, SPDK_RPC_RUNTIME)
 
+/*
+ * Synchronous replication of an lvol to a remote bdev (a measurement harness,
+ * see vbdev_lvol_sync_start). Both methods answer errors with the negative
+ * errno as the JSON-RPC error code.
+ */
+struct rpc_bdev_lvol_sync_replication {
+	char *lvol_name;
+	char *remote_bdev;
+	uint32_t lvol_id;
+};
+
+static void
+free_rpc_bdev_lvol_sync_replication(struct rpc_bdev_lvol_sync_replication *req)
+{
+	free(req->lvol_name);
+	free(req->remote_bdev);
+}
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_sync_replication_start_decoders[] = {
+	{"lvol_name", offsetof(struct rpc_bdev_lvol_sync_replication, lvol_name), spdk_json_decode_string},
+	{"remote_bdev", offsetof(struct rpc_bdev_lvol_sync_replication, remote_bdev), spdk_json_decode_string},
+	{"lvol_id", offsetof(struct rpc_bdev_lvol_sync_replication, lvol_id), spdk_json_decode_uint32, true},
+};
+
+static const struct spdk_json_object_decoder rpc_bdev_lvol_sync_replication_stop_decoders[] = {
+	{"lvol_name", offsetof(struct rpc_bdev_lvol_sync_replication, lvol_name), spdk_json_decode_string},
+};
+
+static struct spdk_lvol *
+rpc_bdev_lvol_sync_replication_get_lvol(const char *lvol_name)
+{
+	struct spdk_bdev *bdev = spdk_bdev_get_by_name(lvol_name);
+
+	if (bdev == NULL) {
+		SPDK_ERRLOG("bdev '%s' does not exist\n", lvol_name);
+		return NULL;
+	}
+	return vbdev_lvol_get_from_bdev(bdev);
+}
+
+static void
+rpc_bdev_lvol_sync_replication_start(struct spdk_jsonrpc_request *request,
+				     const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_sync_replication req = {};
+	struct spdk_lvol *lvol;
+	int rc;
+
+	if (spdk_json_decode_object(params, rpc_bdev_lvol_sync_replication_start_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_sync_replication_start_decoders), &req)) {
+		spdk_jsonrpc_send_error_response(request, -EINVAL, spdk_strerror(EINVAL));
+		goto cleanup;
+	}
+
+	lvol = rpc_bdev_lvol_sync_replication_get_lvol(req.lvol_name);
+	if (lvol == NULL) {
+		spdk_jsonrpc_send_error_response(request, -ENODEV, spdk_strerror(ENODEV));
+		goto cleanup;
+	}
+
+	rc = vbdev_lvol_sync_start(lvol, req.remote_bdev, req.lvol_id);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+		goto cleanup;
+	}
+	spdk_jsonrpc_send_bool_response(request, true);
+
+cleanup:
+	free_rpc_bdev_lvol_sync_replication(&req);
+}
+
+SPDK_RPC_REGISTER("bdev_lvol_sync_replication_start", rpc_bdev_lvol_sync_replication_start,
+		  SPDK_RPC_RUNTIME)
+
+static void
+rpc_bdev_lvol_sync_replication_stop_cb(void *cb_arg, int lvolerrno)
+{
+	struct spdk_jsonrpc_request *request = cb_arg;
+
+	if (lvolerrno != 0) {
+		spdk_jsonrpc_send_error_response(request, lvolerrno, spdk_strerror(-lvolerrno));
+		return;
+	}
+	spdk_jsonrpc_send_bool_response(request, true);
+}
+
+/* Answered once every mirrored write has completed and the remote bdev is closed. */
+static void
+rpc_bdev_lvol_sync_replication_stop(struct spdk_jsonrpc_request *request,
+				    const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_sync_replication req = {};
+	struct spdk_lvol *lvol;
+	int rc;
+
+	if (spdk_json_decode_object(params, rpc_bdev_lvol_sync_replication_stop_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_sync_replication_stop_decoders), &req)) {
+		spdk_jsonrpc_send_error_response(request, -EINVAL, spdk_strerror(EINVAL));
+		goto cleanup;
+	}
+
+	lvol = rpc_bdev_lvol_sync_replication_get_lvol(req.lvol_name);
+	if (lvol == NULL) {
+		spdk_jsonrpc_send_error_response(request, -ENODEV, spdk_strerror(ENODEV));
+		goto cleanup;
+	}
+
+	rc = vbdev_lvol_sync_stop(lvol, rpc_bdev_lvol_sync_replication_stop_cb, request);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+	}
+
+cleanup:
+	free_rpc_bdev_lvol_sync_replication(&req);
+}
+
+SPDK_RPC_REGISTER("bdev_lvol_sync_replication_stop", rpc_bdev_lvol_sync_replication_stop,
+		  SPDK_RPC_RUNTIME)
+
 struct rpc_bdev_lvol_transfer_stat {
 	char *lvol_name;
 };

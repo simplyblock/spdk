@@ -457,6 +457,33 @@ def bdev_lvol_transfer(client, lvol_name=None, lvol_id=0, offset=0, cluster_batc
     return client.call('bdev_lvol_transfer', params)
 
 
+def bdev_lvol_sync_replication_start(client, lvol_name, remote_bdev, lvol_id=None):
+    """Mirror every write, write-zeroes and unmap of an lvol to a remote bdev
+    (a measurement harness).
+
+    Args:
+        lvol_name: name of the source lvol bdev, on the node that leads its lvstore
+        remote_bdev: the target lvol attached as a bdev (namespace mode), or the
+            target lvstore's attached hublvol (hublvol mode, with lvol_id)
+        lvol_id: hublvol mode: the target lvol's map id, 1..65534 (optional;
+            omitted: namespace mode)
+    """
+    params = {'lvol_name': lvol_name, 'remote_bdev': remote_bdev}
+    if lvol_id is not None:
+        params['lvol_id'] = lvol_id
+    return client.call('bdev_lvol_sync_replication_start', params)
+
+
+def bdev_lvol_sync_replication_stop(client, lvol_name):
+    """Stop mirroring an lvol. Answers once every mirrored write has completed
+    and the remote bdev is closed.
+
+    Args:
+        lvol_name: name of the source lvol bdev
+    """
+    return client.call('bdev_lvol_sync_replication_stop', {'lvol_name': lvol_name})
+
+
 def bdev_lvol_merge_base(client, lvol_name, priority_class=None):
     """Start filling a partially replicated landing volume from its base, before
     convert. Returns at once with the job's state; idempotent.
