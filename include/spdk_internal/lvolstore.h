@@ -107,6 +107,7 @@ struct spdk_lvol_bs_dev_req {
 };
 
 struct spdk_lvs_degraded_lvol_set;
+struct lvol_sync_pair;
 
 struct spdk_pending_iorsp {
 	struct spdk_bdev_io *bdev_io;
@@ -247,6 +248,16 @@ struct spdk_lvs_poll_group {
 #define SPDK_LVOL_XFER_CMD_BLOCK_SIZE	4096
 #define SPDK_LVOL_XFER_CMD_BLOCKS	8
 #define SPDK_LVOL_XFER_CMD_SIZE		(SPDK_LVOL_XFER_CMD_BLOCKS * SPDK_LVOL_XFER_CMD_BLOCK_SIZE)
+
+/*
+ * Offset bit of a write sent to a hublvol by synchronous replication (bits
+ * 48..63 carry the target lvol's map id). The receiving hublvol_write clears it
+ * and writes the payload as data: without it a mirrored host write that looks
+ * like a transfer command (or the migration-completed signal) would be written
+ * as data on the source and executed on the target. Write-zeroes and unmap
+ * never carry it.
+ */
+#define SPDK_LVOL_HUB_DATA_ONLY		(1ULL << 47)
 
 enum spdk_lvol_xfer_cmd_type {
 	/* Allocate the listed cluster indexes on the destination blob. */
@@ -558,6 +569,10 @@ struct spdk_lvol {
 	bool			redirect_failed;
 	bool			freezed;
 	bool			redirect_io;
+	/* Pair for an actively mirrored lvol. Start publishes the initialized pair
+	 * and stop clears the pointer with release stores. Each eligible IO loads
+	 * the pointer once with acquire ordering so it sees the initialized pair. */
+	struct lvol_sync_pair	*sync_pair;
 
 	enum xfer_status transfer_status;
 	uint64_t last_offset;

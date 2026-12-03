@@ -35,9 +35,20 @@ static bool vbdev_lvol_resv_lvs_known(struct lvol_store_bdev *lvs_bdev);
     (offset) = ((uint64_t)(lvol_map_id) << 48) | (bdev_offset)
 	
 
+struct lvol_sync_slot;
+
+static void vbdev_lvol_sync_dump_info_json(struct spdk_lvol *lvol, struct spdk_json_write_ctx *w);
+
 struct vbdev_lvol_io {
 	struct spdk_blob_ext_io_opts ext_io_opts;
 	bool redirect_in_progress;
+	/* Synchronous replication: set by lvol_sync_submit for every mirrored IO
+	 * (the context is not zeroed between IOs), read by its two completions. */
+	struct lvol_sync_pair *sync_pair;
+	struct lvol_sync_slot *sync_slot;
+	uint8_t sync_pending;		/* legs not completed yet */
+	bool sync_remote_failed;
+	int sync_local_rc;
 };
 
 static TAILQ_HEAD(, lvol_store_bdev) g_spdk_lvol_pairs = TAILQ_HEAD_INITIALIZER(
@@ -1130,6 +1141,8 @@ vbdev_lvol_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 		}
 	}
 
+	vbdev_lvol_sync_dump_info_json(lvol, w);
+
 end:
 	spdk_json_write_object_end(w);
 
@@ -1255,11 +1268,20 @@ lvol_op_comp(void *cb_arg, int bserrno)
 	spdk_bdev_io_complete(bdev_io, status);
 }
 
+static void lvol_sync_submit(struct spdk_lvol *lvol, struct lvol_sync_pair *pair,
+			     struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io);
+
 static void
 lvol_unmap(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
 	uint64_t start_page, num_pages;
 	struct spdk_blob *blob = lvol->blob;
+	struct lvol_sync_pair *pair = __atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE);
+
+	if (spdk_unlikely(pair != NULL)) {
+		lvol_sync_submit(lvol, pair, ch, bdev_io);
+		return;
+	}
 
 	start_page = bdev_io->u.bdev.offset_blocks;
 	num_pages = bdev_io->u.bdev.num_blocks;
@@ -1306,6 +1328,12 @@ lvol_write_zeroes(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spd
 {
 	uint64_t start_page, num_pages;
 	struct spdk_blob *blob = lvol->blob;
+	struct lvol_sync_pair *pair = __atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE);
+
+	if (spdk_unlikely(pair != NULL)) {
+		lvol_sync_submit(lvol, pair, ch, bdev_io);
+		return;
+	}
 
 	start_page = bdev_io->u.bdev.offset_blocks;
 	num_pages = bdev_io->u.bdev.num_blocks;
@@ -1495,6 +1523,12 @@ lvol_write(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_
 	uint64_t start_page, num_pages;
 	struct spdk_blob *blob = lvol->blob;
 	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+	struct lvol_sync_pair *pair = __atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE);
+
+	if (spdk_unlikely(pair != NULL)) {
+		lvol_sync_submit(lvol, pair, ch, bdev_io);
+		return;
+	}
 	
 	start_page = bdev_io->u.bdev.offset_blocks;
 	num_pages = bdev_io->u.bdev.num_blocks;
@@ -1696,8 +1730,14 @@ hublvol_write(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bd
 	uint64_t start_page, num_pages;
 	struct spdk_blob *blob = lvol->blob;
 	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+	bool data_only;
 
 	start_page = ADJUST_OFFSET(bdev_io->u.bdev.offset_blocks);	
+	/* Sync replication mirrors host writes here, and a host payload can look
+	 * like a transfer command or the migration-completed signal. The source
+	 * writes it as data, so the data-only bit has it written as data here too. */
+	data_only = (start_page & SPDK_LVOL_HUB_DATA_ONLY) != 0;
+	start_page &= ~SPDK_LVOL_HUB_DATA_ONLY;
 	num_pages = bdev_io->u.bdev.num_blocks;
 
 	lvol_io->ext_io_opts.size = sizeof(lvol_io->ext_io_opts);
@@ -1706,11 +1746,11 @@ hublvol_write(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bd
 
 	/* Transfer command (migration and replication): offset 0,
 	 * SPDK_LVOL_XFER_CMD_BLOCKS blocks. */
-	if (start_page == 0 && vbdev_lvol_try_xfer_cmd(lvol, bdev_io)) {
+	if (!data_only && start_page == 0 && vbdev_lvol_try_xfer_cmd(lvol, bdev_io)) {
 		return;
 	}
 
-	if (lvol->migration_flag && start_page == 0 && num_pages == 1) {
+	if (!data_only && lvol->migration_flag && start_page == 0 && num_pages == 1) {
 		//check if the migrate is completed signal recieved
 		// we should extract snapshot name and add this lvol as clone to it
 		// mark migrate process completed
@@ -2218,6 +2258,392 @@ vbdev_redirect_after_migrate(struct spdk_lvol *lvol, struct spdk_io_channel *ch,
 	return;
 }
 
+
+/*
+ * Synchronous replication: the pair of a mirrored lvol.
+ *
+ * The pair owns the descriptor of the remote bdev and one slot per SPDK thread.
+ * A slot keeps that thread's channel of the remote bdev from its first mirrored
+ * write until stop: in this fork spdk_put_io_channel logs on every call and
+ * spdk_get_io_channel takes a process-wide mutex, so a channel taken and dropped
+ * per IO would be what a benchmark of the mirror measures.
+ */
+#ifndef LVOL_SYNC_MAX_THREADS
+/* slots are indexed by spdk_thread_get_id(); the unit test defines a small one */
+#define LVOL_SYNC_MAX_THREADS 256
+#endif
+
+/* touched ONLY by the thread it belongs to */
+struct lvol_sync_slot {
+	/* spdk_bdev_get_io_channel(pair->desc), taken on first use */
+	struct spdk_io_channel	*remote_ch;
+	/* this thread's mirrored writes between submit and completion */
+	uint32_t		inflight;
+	/* the stop walk has passed this thread */
+	bool			released;
+};
+
+struct lvol_sync_pair {
+	struct spdk_bdev_desc	*desc;		/* remote bdev; opened and closed on thread */
+	struct spdk_thread	*thread;	/* the thread start ran on */
+	uint64_t		off_base;	/* 0, or (uint64_t)map_id << 48 */
+	uint64_t		write_flag;	/* 0, or SPDK_LVOL_HUB_DATA_ONLY */
+	uint16_t		map_id;		/* 0 in namespace mode */
+	bool			remote_gone;	/* atomic: the remote bdev was removed */
+	/* atomic: 1 for the stop walk + 1 per slot that holds a channel */
+	uint32_t		refs;
+	uint64_t		remote_errors;	/* atomic */
+	spdk_lvol_op_complete	stop_cb;
+	void			*stop_arg;
+	struct lvol_sync_slot	slots[LVOL_SYNC_MAX_THREADS];
+};
+
+/* The descriptor stays open after a REMOVE, so the removed bdev stays pending
+ * until stop closes it; every mirrored write fails meanwhile. */
+static void
+lvol_sync_remote_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
+{
+	struct lvol_sync_pair *pair = ctx;
+
+	if (type != SPDK_BDEV_EVENT_REMOVE) {
+		return;
+	}
+	SPDK_WARNLOG("sync replication: remote bdev %s removed, mirrored writes fail until stop\n",
+		     spdk_bdev_get_name(bdev));
+	__atomic_store_n(&pair->remote_gone, true, __ATOMIC_RELEASE);
+}
+
+static void
+lvol_sync_pair_finish(void *ctx)
+{
+	struct lvol_sync_pair *pair = ctx;
+
+	spdk_bdev_close(pair->desc);
+	pair->stop_cb(pair->stop_arg, 0);
+	free(pair);
+}
+
+/* The descriptor is closed on the thread that opened it, whoever drops the last
+ * reference: the stop walk's completion or the last write of a released slot. */
+static void
+lvol_sync_pair_put(struct lvol_sync_pair *pair)
+{
+	if (__atomic_sub_fetch(&pair->refs, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	if (spdk_get_thread() == pair->thread) {
+		lvol_sync_pair_finish(pair);
+	} else {
+		spdk_thread_send_msg(pair->thread, lvol_sync_pair_finish, pair);
+	}
+}
+
+/*
+ * Let a slot go after one of its mirrored writes: the last write of a slot the
+ * stop walk has passed puts the thread's channel and drops the slot's reference.
+ * That can be the pair's last reference: the pair may be freed and stop's cb_fn
+ * called before this returns, so the caller does everything it needs the pair
+ * for (counting a remote failure, completing the host IO) first and touches
+ * neither the pair nor the slot afterwards. Called on the slot's thread.
+ */
+static void
+lvol_sync_slot_put(struct lvol_sync_pair *pair, struct lvol_sync_slot *slot)
+{
+	assert(slot->inflight > 0);
+	if (--slot->inflight != 0 || !slot->released) {
+		return;
+	}
+	spdk_put_io_channel(slot->remote_ch);
+	slot->remote_ch = NULL;
+	lvol_sync_pair_put(pair);
+}
+
+/*
+ * A mirrored IO whose remote leg failed, or could not be sent. It fails the host
+ * IO without lvol_op_comp: its error branch starts the leader-loss handling, and
+ * a failure of the remote leg is the target cluster's, not this lvstore's.
+ */
+static void
+lvol_sync_remote_failure(struct lvol_sync_pair *pair, struct spdk_bdev_io *bdev_io)
+{
+	struct spdk_lvol *lvol = bdev_io->bdev->ctxt;
+
+	__atomic_sub_fetch(&lvol->lvol_store->current_io_t, 1, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&pair->remote_errors, 1, __ATOMIC_RELAXED);
+	spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
+}
+
+/* Both legs complete on the submitting thread, so sync_pending needs no atomics. */
+static void
+lvol_sync_leg_done(struct spdk_bdev_io *bdev_io)
+{
+	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+	struct lvol_sync_pair *pair = lvol_io->sync_pair;
+	struct lvol_sync_slot *slot = lvol_io->sync_slot;
+
+	if (--lvol_io->sync_pending != 0) {
+		return;
+	}
+	if (lvol_io->sync_local_rc != 0) {
+		/* a local failure is handled as it is without a mirror */
+		lvol_op_comp(bdev_io, lvol_io->sync_local_rc);
+	} else if (lvol_io->sync_remote_failed) {
+		lvol_sync_remote_failure(pair, bdev_io);
+	} else {
+		lvol_op_comp(bdev_io, 0);
+	}
+	/* may free the pair (see lvol_sync_slot_put): nothing touches it afterwards */
+	lvol_sync_slot_put(pair, slot);
+}
+
+static void
+lvol_sync_remote_cpl(struct spdk_bdev_io *remote_io, bool success, void *cb_arg)
+{
+	struct spdk_bdev_io *bdev_io = cb_arg;
+	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+
+	lvol_io->sync_remote_failed = !success;
+	spdk_bdev_free_io(remote_io);
+	lvol_sync_leg_done(bdev_io);
+}
+
+static void
+lvol_sync_local_cpl(void *cb_arg, int bserrno)
+{
+	struct spdk_bdev_io *bdev_io = cb_arg;
+	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+
+	lvol_io->sync_local_rc = bserrno;
+	lvol_sync_leg_done(bdev_io);
+}
+
+/*
+ * A write, write-zeroes or unmap of a mirrored lvol: the remote leg is sent first,
+ * then the same blob call as without a mirror, and the host IO completes when both
+ * have. A remote leg that cannot be sent fails the host IO before the blob is
+ * touched. Either leg may complete inline, the whole IO included, so nothing
+ * touches bdev_io once the local leg is submitted.
+ */
+static void
+lvol_sync_submit(struct spdk_lvol *lvol, struct lvol_sync_pair *pair, struct spdk_io_channel *ch,
+		 struct spdk_bdev_io *bdev_io)
+{
+	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
+	uint64_t tid = spdk_thread_get_id(spdk_get_thread());
+	uint64_t offset = pair->off_base | bdev_io->u.bdev.offset_blocks;
+	struct spdk_bdev_ext_io_opts bdev_io_opts;
+	struct lvol_sync_slot *slot;
+	int rc;
+
+	if (tid >= LVOL_SYNC_MAX_THREADS || __atomic_load_n(&pair->remote_gone, __ATOMIC_ACQUIRE)) {
+		lvol_sync_remote_failure(pair, bdev_io);
+		return;
+	}
+	slot = &pair->slots[tid];
+	if (slot->released) {
+		lvol_sync_remote_failure(pair, bdev_io);
+		return;
+	}
+	if (slot->remote_ch == NULL) {
+		/* nothing is cached on failure: the thread's next write tries again */
+		slot->remote_ch = spdk_bdev_get_io_channel(pair->desc);
+		if (slot->remote_ch == NULL) {
+			lvol_sync_remote_failure(pair, bdev_io);
+			return;
+		}
+		__atomic_add_fetch(&pair->refs, 1, __ATOMIC_ACQ_REL);
+	}
+	slot->inflight++;
+
+	lvol_io->sync_pair = pair;
+	lvol_io->sync_slot = slot;
+	lvol_io->sync_pending = 2;
+	lvol_io->sync_local_rc = 0;
+	lvol_io->sync_remote_failed = false;
+
+	/* Only a write carries the data-only bit: the receivers of write-zeroes and
+	 * unmap would take it for part of the offset. */
+	switch (bdev_io->type) {
+	case SPDK_BDEV_IO_TYPE_WRITE:
+		lvol_io->ext_io_opts.size = sizeof(lvol_io->ext_io_opts);
+		lvol_io->ext_io_opts.memory_domain = bdev_io->u.bdev.memory_domain;
+		lvol_io->ext_io_opts.memory_domain_ctx = bdev_io->u.bdev.memory_domain_ctx;
+		blob_ext_io_opts_to_bdev_opts(&bdev_io_opts, &lvol_io->ext_io_opts);
+		rc = spdk_bdev_writev_blocks_ext(pair->desc, slot->remote_ch, bdev_io->u.bdev.iovs,
+						 bdev_io->u.bdev.iovcnt, offset | pair->write_flag,
+						 bdev_io->u.bdev.num_blocks, lvol_sync_remote_cpl, bdev_io,
+						 &bdev_io_opts);
+		break;
+	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+		rc = spdk_bdev_write_zeroes_blocks(pair->desc, slot->remote_ch, offset,
+						   bdev_io->u.bdev.num_blocks, lvol_sync_remote_cpl, bdev_io);
+		break;
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+		rc = spdk_bdev_unmap_blocks(pair->desc, slot->remote_ch, offset,
+					    bdev_io->u.bdev.num_blocks, lvol_sync_remote_cpl, bdev_io);
+		break;
+	default:
+		assert(false);
+		rc = -EINVAL;
+		break;
+	}
+	if (rc != 0) {
+		lvol_sync_remote_failure(pair, bdev_io);
+		lvol_sync_slot_put(pair, slot);
+		return;
+	}
+
+	switch (bdev_io->type) {
+	case SPDK_BDEV_IO_TYPE_WRITE:
+		spdk_blob_io_writev_ext(lvol->blob, ch, bdev_io->u.bdev.iovs, bdev_io->u.bdev.iovcnt,
+					bdev_io->u.bdev.offset_blocks, bdev_io->u.bdev.num_blocks,
+					lvol_sync_local_cpl, bdev_io, &lvol_io->ext_io_opts);
+		break;
+	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+		spdk_blob_io_write_zeroes(lvol->blob, ch, bdev_io->u.bdev.offset_blocks,
+					  bdev_io->u.bdev.num_blocks, lvol_sync_local_cpl, bdev_io);
+		break;
+	default:
+		spdk_blob_io_unmap(lvol->blob, ch, bdev_io->u.bdev.offset_blocks,
+				   bdev_io->u.bdev.num_blocks, lvol_sync_local_cpl, bdev_io);
+		break;
+	}
+}
+
+/* Stop walk, on every thread: a thread's slot is released here, its channel put
+ * now when no write of it is in flight, otherwise by its last write. */
+static void
+lvol_sync_release_slot(void *ctx)
+{
+	struct lvol_sync_pair *pair = ctx;
+	uint64_t tid = spdk_thread_get_id(spdk_get_thread());
+	struct lvol_sync_slot *slot;
+
+	if (tid >= LVOL_SYNC_MAX_THREADS) {
+		return;
+	}
+	slot = &pair->slots[tid];
+	slot->released = true;
+	if (slot->remote_ch != NULL && slot->inflight == 0) {
+		spdk_put_io_channel(slot->remote_ch);
+		slot->remote_ch = NULL;
+		lvol_sync_pair_put(pair);
+	}
+}
+
+/* Every thread has passed a message boundary since sync_pair was cleared, so
+ * none is still inside a submit that loaded the pair: drop the walk's reference. */
+static void
+lvol_sync_walk_done(void *ctx)
+{
+	lvol_sync_pair_put(ctx);
+}
+
+int
+vbdev_lvol_sync_start(struct spdk_lvol *lvol, const char *remote_bdev, uint32_t lvol_id)
+{
+	struct spdk_lvol_store *lvs = lvol->lvol_store;
+	struct lvol_sync_pair *pair;
+	struct spdk_bdev *rb;
+	int rc;
+
+	if (lvol->hublvol) {
+		return -EINVAL;
+	}
+	if (lvol_id >= SPDK_COUNTOF(lvs->lvol_map.lvol)) {
+		return -EINVAL;
+	}
+	if (!lvs->leader) {
+		return -EPERM;
+	}
+	if (__atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE) != NULL) {
+		return -EEXIST;
+	}
+
+	pair = calloc(1, sizeof(*pair));
+	if (pair == NULL) {
+		return -ENOMEM;
+	}
+	pair->refs = 1;
+	pair->thread = spdk_get_thread();
+
+	rc = spdk_bdev_open_ext(remote_bdev, true, lvol_sync_remote_event_cb, pair, &pair->desc);
+	if (rc != 0) {
+		SPDK_ERRLOG("sync replication of %s: cannot open remote bdev %s: %s\n",
+			    lvol->unique_id, remote_bdev, spdk_strerror(-rc));
+		free(pair);
+		return -ENODEV;
+	}
+
+	/* In hublvol mode the lvol's offsets must stay below the data-only bit,
+	 * which the receiver strips; the hublvol's own block count is UINT64_MAX. */
+	rb = spdk_bdev_desc_get_bdev(pair->desc);
+	if (rb == lvol->bdev || rb->blocklen != lvol->bdev->blocklen ||
+	    (lvol_id == 0 && rb->blockcnt != lvol->bdev->blockcnt) ||
+	    (lvol_id != 0 && lvol->bdev->blockcnt >= SPDK_LVOL_HUB_DATA_ONLY)) {
+		SPDK_ERRLOG("sync replication of %s: remote bdev %s does not fit (blocklen %" PRIu32
+			    ", blockcnt %" PRIu64 ")\n", lvol->unique_id, remote_bdev,
+			    rb->blocklen, rb->blockcnt);
+		spdk_bdev_close(pair->desc);
+		free(pair);
+		return -EINVAL;
+	}
+
+	if (lvol_id != 0) {
+		pair->off_base = (uint64_t)lvol_id << ID_SHIFT_AMOUNT;
+		pair->write_flag = SPDK_LVOL_HUB_DATA_ONLY;
+		pair->map_id = lvol_id;
+	}
+
+	__atomic_store_n(&lvol->sync_pair, pair, __ATOMIC_RELEASE);
+	SPDK_NOTICELOG("sync replication of %s to %s started (%s mode, lvol_id %" PRIu32 ")\n",
+		       lvol->unique_id, remote_bdev, lvol_id ? "hublvol" : "namespace", lvol_id);
+	return 0;
+}
+
+int
+vbdev_lvol_sync_stop(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg)
+{
+	struct lvol_sync_pair *pair = __atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE);
+
+	if (pair == NULL) {
+		return -ENOENT;
+	}
+	pair->stop_cb = cb_fn;
+	pair->stop_arg = cb_arg;
+	/* new writes take the plain local path from here on */
+	__atomic_store_n(&lvol->sync_pair, NULL, __ATOMIC_RELEASE);
+	SPDK_NOTICELOG("sync replication of %s: stopping (%" PRIu64 " remote errors)\n",
+		       lvol->unique_id, __atomic_load_n(&pair->remote_errors, __ATOMIC_RELAXED));
+	spdk_for_each_thread(lvol_sync_release_slot, pair, lvol_sync_walk_done);
+	return 0;
+}
+
+/*
+ * The "sync_replication" object of the lvol's bdev info, written only while the
+ * lvol is mirrored. The acquire load alone would not keep the pair alive: what
+ * does is that bdev info is dumped on the app thread, which is pair->thread,
+ * the one thread where stop clears sync_pair and where the pair is freed.
+ */
+static void
+vbdev_lvol_sync_dump_info_json(struct spdk_lvol *lvol, struct spdk_json_write_ctx *w)
+{
+	struct lvol_sync_pair *pair = __atomic_load_n(&lvol->sync_pair, __ATOMIC_ACQUIRE);
+
+	if (pair == NULL) {
+		return;
+	}
+	spdk_json_write_named_object_begin(w, "sync_replication");
+	spdk_json_write_named_string(w, "mode", pair->map_id ? "hublvol" : "namespace");
+	spdk_json_write_named_string(w, "remote_bdev",
+				     spdk_bdev_get_name(spdk_bdev_desc_get_bdev(pair->desc)));
+	spdk_json_write_named_uint32(w, "lvol_id", pair->map_id);
+	spdk_json_write_named_bool(w, "remote_gone",
+				   __atomic_load_n(&pair->remote_gone, __ATOMIC_ACQUIRE));
+	spdk_json_write_named_uint64(w, "remote_errors",
+				     __atomic_load_n(&pair->remote_errors, __ATOMIC_RELAXED));
+	spdk_json_write_object_end(w);
+}
 
 /*
  * Two-node arbitration (review on #76, point 3): after a fence, incoming IO must not

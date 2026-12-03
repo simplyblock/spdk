@@ -8,9 +8,10 @@
 #include "spdk/string.h"
 
 #include "common/lib/ut_multithread.c"
+/* main allocates 5 threads, ids 1..5: UT threads 0, 1, 2 have a sync replication
+ * slot, UT threads 3 and 4 are beyond the limit. */
+#define LVOL_SYNC_MAX_THREADS 4
 #include "bdev/lvol/vbdev_lvol.c"
-
-#include "unit/lib/json_mock.c"
 
 #define SPDK_BS_PAGE_SIZE 0x1000
 
@@ -41,8 +42,6 @@ bool g_ext_api_called;
 bool g_bdev_is_missing = false;
 
 DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
-DEFINE_STUB_V(spdk_blob_alloc_clusters, (struct spdk_blob *blob, const uint32_t *clusters,
-		uint32_t count, spdk_blob_op_complete cb_fn, void *cb_arg));
 DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
 DEFINE_STUB_V(spdk_blob_set_io_priority_class, (struct spdk_blob *blob, int priority_class));
 DEFINE_STUB_V(spdk_lvs_set_leader_by_uuid, (struct spdk_lvol_store *lvs, bool leader));
@@ -95,21 +94,126 @@ DEFINE_STUB(spdk_blob_get_geometry, uint8_t, (struct spdk_blob *blob), 0);
 DEFINE_STUB(spdk_blob_get_open_ref, uint32_t, (struct spdk_blob *blob), 0);
 DEFINE_STUB(spdk_lvol_copy_blob, int, (struct spdk_lvol *lvol), 0);
 DEFINE_STUB(spdk_bs_get_md_thread, struct spdk_thread *, (struct spdk_blob_store *bs), NULL);
-DEFINE_STUB(spdk_bdev_writev_blocks_ext, int,
-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, struct iovec *iov, int iovcnt,
-	     uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
-	     void *cb_arg, struct spdk_bdev_ext_io_opts *opts), 0);
 DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *g_bdev_io));
-DEFINE_STUB(spdk_bdev_write_zeroes_blocks, int,
-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset_blocks,
-	     uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
-DEFINE_STUB(spdk_bdev_unmap_blocks, int,
-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset_blocks,
-	     uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
-DEFINE_STUB(spdk_bdev_readv_blocks_ext, int,
-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, struct iovec *iov, int iovcnt,
-	     uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
-	     void *cb_arg, struct spdk_bdev_ext_io_opts *opts), 0);
+
+/* Counted and recorded; completes inline with 0, so a transfer command that
+ * reaches it completes its host IO and frees its context. */
+static struct {
+	int			calls;
+	struct spdk_blob	*blob;
+	uint32_t		count;
+	uint32_t		first;
+} g_ut_alloc;
+
+void
+spdk_blob_alloc_clusters(struct spdk_blob *blob, const uint32_t *clusters, uint32_t count,
+			 spdk_blob_op_complete cb_fn, void *cb_arg)
+{
+	g_ut_alloc.calls++;
+	g_ut_alloc.blob = blob;
+	g_ut_alloc.count = count;
+	g_ut_alloc.first = count > 0 ? clusters[0] : UINT32_MAX;
+	cb_fn(cb_arg, 0);
+}
+
+/*
+ * Control the remote write, write-zeroes and unmap fakes for hub and mirror IO.
+ * A nonzero g_ut_rio_rc rejects submission. Successful submissions save the
+ * callback by default so the test can choose when to complete it. Set
+ * g_ut_rio_inline for inline completion with g_ut_rio_inline_success.
+ */
+static struct {
+	int			writev_calls;
+	int			wz_calls;
+	int			unmap_calls;
+	int			readv_calls;
+	struct spdk_bdev_desc	*desc;
+	struct spdk_io_channel	*ch;
+	struct iovec		*iov;		/* of the last write */
+	int			iovcnt;
+	uint64_t		offset;
+	uint64_t		num_blocks;
+	spdk_bdev_io_completion_cb cb;
+	void			*cb_arg;
+} g_ut_rio;
+static int g_ut_rio_rc;
+static bool g_ut_rio_inline;
+static bool g_ut_rio_inline_success;
+/* what a kept callback gets as its bdev_io; spdk_bdev_free_io is a stub */
+static struct spdk_bdev_io g_ut_rio_bdev_io;
+
+static int
+ut_rio_submit(int *calls, struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+	      uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+	      void *cb_arg)
+{
+	(*calls)++;
+	g_ut_rio.desc = desc;
+	g_ut_rio.ch = ch;
+	g_ut_rio.offset = offset_blocks;
+	g_ut_rio.num_blocks = num_blocks;
+	if (g_ut_rio_rc != 0) {
+		return g_ut_rio_rc;
+	}
+	if (g_ut_rio_inline) {
+		cb(&g_ut_rio_bdev_io, g_ut_rio_inline_success, cb_arg);
+		return 0;
+	}
+	g_ut_rio.cb = cb;
+	g_ut_rio.cb_arg = cb_arg;
+	return 0;
+}
+
+/* Complete the kept remote IO; the callback may submit the next one. */
+static void
+ut_rio_complete(bool success)
+{
+	spdk_bdev_io_completion_cb cb = g_ut_rio.cb;
+	void *cb_arg = g_ut_rio.cb_arg;
+
+	SPDK_CU_ASSERT_FATAL(cb != NULL);
+	g_ut_rio.cb = NULL;
+	g_ut_rio.cb_arg = NULL;
+	cb(&g_ut_rio_bdev_io, success, cb_arg);
+}
+
+int
+spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+			    struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+			    spdk_bdev_io_completion_cb cb, void *cb_arg,
+			    struct spdk_bdev_ext_io_opts *opts)
+{
+	g_ut_rio.iov = iov;
+	g_ut_rio.iovcnt = iovcnt;
+	return ut_rio_submit(&g_ut_rio.writev_calls, desc, ch, offset_blocks, num_blocks, cb, cb_arg);
+}
+
+int
+spdk_bdev_write_zeroes_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+			      uint64_t offset_blocks, uint64_t num_blocks,
+			      spdk_bdev_io_completion_cb cb, void *cb_arg)
+{
+	return ut_rio_submit(&g_ut_rio.wz_calls, desc, ch, offset_blocks, num_blocks, cb, cb_arg);
+}
+
+int
+spdk_bdev_unmap_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+		       uint64_t offset_blocks, uint64_t num_blocks,
+		       spdk_bdev_io_completion_cb cb, void *cb_arg)
+{
+	return ut_rio_submit(&g_ut_rio.unmap_calls, desc, ch, offset_blocks, num_blocks, cb, cb_arg);
+}
+
+/* Count unexpected remote reads without completing them. */
+int
+spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+			   struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+			   spdk_bdev_io_completion_cb cb, void *cb_arg,
+			   struct spdk_bdev_ext_io_opts *opts)
+{
+	g_ut_rio.readv_calls++;
+	return 0;
+}
 DEFINE_STUB(spdk_lvol_get_xfer_whole_cluster_pct, uint32_t, (void), 100);
 struct spdk_blob {
 	uint64_t	id;
@@ -184,11 +288,125 @@ ut_hub_ch_destroy(void *io_device, void *ctx_buf)
 	g_ut_hub_channels--;
 }
 
+struct spdk_bdev_desc {
+	struct spdk_bdev	*bdev;
+	bool			write;
+	spdk_bdev_event_cb_t	event_cb;
+	void			*event_ctx;
+};
+
+/* Descriptors the fake spdk_bdev_open_ext handed out and that are not closed yet.
+ * Tests also use made-up descriptor pointers (UT_HUB_DESC, ...): only a
+ * descriptor found here may be dereferenced. */
+#define UT_MAX_DESCS 16
+static struct spdk_bdev_desc *g_ut_descs[UT_MAX_DESCS];
+static int g_ut_bdev_opens;
+static int g_ut_bdev_closes;
+static struct spdk_thread *g_ut_bdev_close_thread;
+
+static bool
+ut_desc_is_open(struct spdk_bdev_desc *desc)
+{
+	int i;
+
+	for (i = 0; i < UT_MAX_DESCS; i++) {
+		if (desc != NULL && g_ut_descs[i] == desc) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Remote bdevs a test registers (sync replication): spdk_bdev_get_by_name finds
+ * them, each is an io_device whose channels are real and counted. */
+#define UT_MAX_REMOTE_BDEVS 8
+static struct spdk_bdev *g_ut_remote_bdevs[UT_MAX_REMOTE_BDEVS];
+static int g_ut_remote_channels;
+static int g_ut_remote_get_ch_calls;
+static bool g_ut_remote_ch_null;
+
+static int
+ut_remote_ch_create(void *io_device, void *ctx_buf)
+{
+	g_ut_remote_channels++;
+	return 0;
+}
+
+static void
+ut_remote_ch_destroy(void *io_device, void *ctx_buf)
+{
+	g_ut_remote_channels--;
+}
+
+static bool
+ut_remote_bdev_known(struct spdk_bdev *bdev)
+{
+	int i;
+
+	for (i = 0; i < UT_MAX_REMOTE_BDEVS; i++) {
+		if (g_ut_remote_bdevs[i] == bdev) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+ut_remote_bdev_add(struct spdk_bdev *bdev)
+{
+	int i;
+
+	for (i = 0; i < UT_MAX_REMOTE_BDEVS; i++) {
+		if (g_ut_remote_bdevs[i] == NULL) {
+			g_ut_remote_bdevs[i] = bdev;
+			spdk_io_device_register(bdev, ut_remote_ch_create, ut_remote_ch_destroy, 0,
+						bdev->name);
+			return;
+		}
+	}
+	SPDK_CU_ASSERT_FATAL(false);
+}
+
+static void
+ut_remote_bdevs_clear(void)
+{
+	int i;
+
+	for (i = 0; i < UT_MAX_REMOTE_BDEVS; i++) {
+		if (g_ut_remote_bdevs[i] != NULL) {
+			spdk_io_device_unregister(g_ut_remote_bdevs[i], NULL);
+			g_ut_remote_bdevs[i] = NULL;
+		}
+	}
+	poll_threads();
+	g_ut_remote_ch_null = false;
+}
+
+/* What the bdev layer does on hot-remove: the event callback of every open
+ * descriptor of the bdev is called with REMOVE. */
+static void
+ut_remote_bdev_fire_remove(struct spdk_bdev *bdev)
+{
+	int i;
+
+	for (i = 0; i < UT_MAX_DESCS; i++) {
+		if (g_ut_descs[i] != NULL && g_ut_descs[i]->bdev == bdev &&
+		    g_ut_descs[i]->event_cb != NULL) {
+			g_ut_descs[i]->event_cb(SPDK_BDEV_EVENT_REMOVE, bdev,
+						g_ut_descs[i]->event_ctx);
+		}
+	}
+}
+
 struct spdk_io_channel *
 spdk_bdev_get_io_channel(struct spdk_bdev_desc *desc)
 {
 	if (desc == UT_HUB_DESC) {
 		return g_ut_hub_registered ? spdk_get_io_channel(g_ut_hub_dev) : NULL;
+	}
+	if (ut_desc_is_open(desc) && ut_remote_bdev_known(desc->bdev)) {
+		g_ut_remote_get_ch_calls++;
+		return g_ut_remote_ch_null ? NULL : spdk_get_io_channel(desc->bdev);
 	}
 	if (desc != NULL) {
 		return (struct spdk_io_channel *)0x1;
@@ -727,7 +945,7 @@ struct spdk_bdev *
 spdk_bdev_get_by_name(const char *bdev_name)
 {
 	struct spdk_uuid uuid;
-	int rc;
+	int rc, i;
 
 	if (g_bdev.name != NULL && !strcmp(g_bdev.name, bdev_name)) {
 		return &g_bdev;
@@ -738,12 +956,14 @@ spdk_bdev_get_by_name(const char *bdev_name)
 		return &g_bdev;
 	}
 
+	for (i = 0; i < UT_MAX_REMOTE_BDEVS; i++) {
+		if (g_ut_remote_bdevs[i] != NULL && !strcmp(g_ut_remote_bdevs[i]->name, bdev_name)) {
+			return g_ut_remote_bdevs[i];
+		}
+	}
+
 	return NULL;
 }
-
-struct spdk_bdev_desc {
-	struct spdk_bdev *bdev;
-};
 
 int
 spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event_cb,
@@ -751,6 +971,7 @@ spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event
 {
 	struct spdk_bdev_desc *desc;
 	struct spdk_bdev *bdev;
+	int i;
 
 	bdev = spdk_bdev_get_by_name(bdev_name);
 	if (bdev == NULL) {
@@ -763,6 +984,17 @@ spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event
 	}
 
 	desc->bdev = bdev;
+	desc->write = write;
+	desc->event_cb = event_cb;
+	desc->event_ctx = event_ctx;
+	for (i = 0; i < UT_MAX_DESCS; i++) {
+		if (g_ut_descs[i] == NULL) {
+			g_ut_descs[i] = desc;
+			break;
+		}
+	}
+	SPDK_CU_ASSERT_FATAL(i < UT_MAX_DESCS);
+	g_ut_bdev_opens++;
 	*_desc = desc;
 	return 0;
 }
@@ -770,6 +1002,15 @@ spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event
 void
 spdk_bdev_close(struct spdk_bdev_desc *desc)
 {
+	int i;
+
+	for (i = 0; i < UT_MAX_DESCS; i++) {
+		if (g_ut_descs[i] == desc) {
+			g_ut_descs[i] = NULL;
+		}
+	}
+	g_ut_bdev_closes++;
+	g_ut_bdev_close_thread = spdk_get_thread();
 	free(desc);
 }
 
@@ -836,9 +1077,12 @@ spdk_lvol_destroy_async(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, voi
 	free(lvol);
 }
 
+static int g_ut_io_completes;
+
 void
 spdk_bdev_io_complete(struct spdk_bdev_io *bdev_io, enum spdk_bdev_io_status status)
 {
+	g_ut_io_completes++;
 	bdev_io->internal.status = status;
 }
 
@@ -848,10 +1092,84 @@ struct spdk_io_channel *spdk_lvol_get_io_channel(struct spdk_lvol *lvol)
 	return g_ch;
 }
 
+/* set by a test that wants a READ to go on to the blob read */
+static bool g_ut_get_buf_inline;
+
 void
 spdk_bdev_io_get_buf(struct spdk_bdev_io *bdev_io, spdk_bdev_io_get_buf_cb cb, uint64_t len)
 {
 	CU_ASSERT(cb == lvol_get_buf_cb);
+	if (g_ut_get_buf_inline) {
+		cb(g_ch, bdev_io, true);
+	}
+}
+
+/*
+ * Blob write, write-zeroes and unmap fakes complete inline with
+ * g_ut_blob_rc, which defaults to 0.
+ * Set g_ut_blob_keep to let the test choose when to complete the callback
+ * through ut_blob_complete.
+ */
+static int g_ut_blob_writev_calls;
+static int g_ut_blob_wz_calls;
+static int g_ut_blob_unmap_calls;
+static int g_ut_blob_readv_calls;
+static int g_ut_blob_rc;
+static bool g_ut_blob_keep;
+static spdk_blob_op_complete g_ut_blob_cb;
+static void *g_ut_blob_cb_arg;
+
+static void
+ut_blob_io_done(int *calls, spdk_blob_op_complete cb_fn, void *cb_arg)
+{
+	(*calls)++;
+	if (g_ut_blob_keep) {
+		g_ut_blob_cb = cb_fn;
+		g_ut_blob_cb_arg = cb_arg;
+		return;
+	}
+	cb_fn(cb_arg, g_ut_blob_rc);
+}
+
+/*
+ * What the blob IO fakes expect: by default the lvol of the tests (blob NULL),
+ * g_ch and g_io's offset. A test of a hublvol write sets the mapped lvol's
+ * blob, its channel and the decoded offset instead.
+ */
+static struct {
+	bool			set;
+	struct spdk_blob	*blob;
+	struct spdk_io_channel	*channel;
+	uint64_t		offset;
+} g_ut_blob_expect;
+
+static void
+ut_blob_io_check(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t offset,
+		 uint64_t length)
+{
+	if (g_ut_blob_expect.set) {
+		CU_ASSERT(blob == g_ut_blob_expect.blob);
+		CU_ASSERT(channel == g_ut_blob_expect.channel);
+		CU_ASSERT(offset == g_ut_blob_expect.offset);
+	} else {
+		CU_ASSERT(blob == NULL);
+		CU_ASSERT(channel == g_ch);
+		CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
+	}
+	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+}
+
+/* Complete the kept blob IO; the callback may submit the next one. */
+static void
+ut_blob_complete(int bserrno)
+{
+	spdk_blob_op_complete cb_fn = g_ut_blob_cb;
+	void *cb_arg = g_ut_blob_cb_arg;
+
+	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+	g_ut_blob_cb = NULL;
+	g_ut_blob_cb_arg = NULL;
+	cb_fn(cb_arg, bserrno);
 }
 
 void
@@ -859,10 +1177,7 @@ spdk_blob_io_read(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		  void *payload, uint64_t offset, uint64_t length,
 		  spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	cb_fn(cb_arg, 0);
 }
 
@@ -871,10 +1186,7 @@ spdk_blob_io_write(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		   void *payload, uint64_t offset, uint64_t length,
 		   spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	cb_fn(cb_arg, 0);
 }
 
@@ -882,22 +1194,16 @@ void
 spdk_blob_io_unmap(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		   uint64_t offset, uint64_t length, spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
-	cb_fn(cb_arg, 0);
+	ut_blob_io_check(blob, channel, offset, length);
+	ut_blob_io_done(&g_ut_blob_unmap_calls, cb_fn, cb_arg);
 }
 
 void
 spdk_blob_io_write_zeroes(struct spdk_blob *blob, struct spdk_io_channel *channel,
 			  uint64_t offset, uint64_t length, spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
-	cb_fn(cb_arg, 0);
+	ut_blob_io_check(blob, channel, offset, length);
+	ut_blob_io_done(&g_ut_blob_wz_calls, cb_fn, cb_arg);
 }
 
 void
@@ -905,10 +1211,7 @@ spdk_blob_io_writev(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		    struct iovec *iov, int iovcnt, uint64_t offset, uint64_t length,
 		    spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	cb_fn(cb_arg, 0);
 }
 
@@ -920,13 +1223,12 @@ spdk_blob_io_writev_ext(struct spdk_blob *blob, struct spdk_io_channel *channel,
 {
 	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)g_io->driver_ctx;
 
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	CU_ASSERT(io_opts == &lvol_io->ext_io_opts);
+	CU_ASSERT(iov == g_io->u.bdev.iovs);
+	CU_ASSERT(iovcnt == g_io->u.bdev.iovcnt);
 	g_ext_api_called = true;
-	cb_fn(cb_arg, 0);
+	ut_blob_io_done(&g_ut_blob_writev_calls, cb_fn, cb_arg);
 }
 
 void
@@ -934,10 +1236,7 @@ spdk_blob_io_readv(struct spdk_blob *blob, struct spdk_io_channel *channel,
 		   struct iovec *iov, int iovcnt, uint64_t offset, uint64_t length,
 		   spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	cb_fn(cb_arg, 0);
 }
 
@@ -949,12 +1248,10 @@ spdk_blob_io_readv_ext(struct spdk_blob *blob, struct spdk_io_channel *channel,
 {
 	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)g_io->driver_ctx;
 
-	CU_ASSERT(blob == NULL);
-	CU_ASSERT(channel == g_ch);
-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+	ut_blob_io_check(blob, channel, offset, length);
 	CU_ASSERT(io_opts == &lvol_io->ext_io_opts);
 	g_ext_api_called = true;
+	g_ut_blob_readv_calls++;
 	cb_fn(cb_arg, 0);
 }
 
@@ -4233,6 +4530,1228 @@ ut_lvol_resv_forward(void)
 }
 
 
+/* --- synchronous replication: start and stop ------------------------------ */
+
+static struct spdk_lvol_store g_sync_lvs;
+static struct spdk_bdev g_sync_lvol_bdev;	/* the source lvol's own bdev */
+static struct spdk_bdev g_sync_ns_bdev;		/* namespace mode: the lvol's size */
+static struct spdk_bdev g_sync_hub_bdev;	/* hublvol mode: a hublvol */
+static struct spdk_bdev g_sync_bs512_bdev;	/* a different block size, the same count */
+static struct spdk_bdev g_sync_cnt_bdev;	/* one block more than the lvol */
+static int g_sync_stop_calls;
+static int g_sync_stop_rc;
+static void *g_sync_stop_arg;
+static struct spdk_thread *g_sync_stop_thread;
+/* g_ut_bdev_closes when cb_fn ran: the remote bdev is closed before stop answers */
+static int g_sync_stop_closes;
+
+static void
+ut_sync_stop_done(void *cb_arg, int rc)
+{
+	g_sync_stop_calls++;
+	g_sync_stop_rc = rc;
+	g_sync_stop_arg = cb_arg;
+	g_sync_stop_thread = spdk_get_thread();
+	g_sync_stop_closes = g_ut_bdev_closes;
+}
+
+static void
+ut_sync_bdev_init(struct spdk_bdev *bdev, const char *name, uint32_t blocklen, uint64_t blockcnt)
+{
+	memset(bdev, 0, sizeof(*bdev));
+	bdev->name = (char *)name;
+	bdev->blocklen = blocklen;
+	bdev->blockcnt = blockcnt;
+}
+
+/* A leader lvstore's lvol with a bdev of 1024 blocks of 4 KiB, and the remote
+ * bdevs the tests open. Runs on UT thread 0. */
+static struct spdk_lvol *
+ut_sync_setup(void)
+{
+	struct spdk_lvol *lvol;
+
+	set_thread(0);
+	memset(&g_sync_lvs, 0, sizeof(g_sync_lvs));
+	g_sync_lvs.leader = true;
+	lvol = calloc(1, sizeof(*lvol));
+	SPDK_CU_ASSERT_FATAL(lvol != NULL);
+	lvol->lvol_store = &g_sync_lvs;
+	snprintf(lvol->unique_id, sizeof(lvol->unique_id), "sync_lvol");
+
+	ut_sync_bdev_init(&g_sync_lvol_bdev, "sync_lvol", 4096, 1024);
+	g_sync_lvol_bdev.ctxt = lvol;
+	lvol->bdev = &g_sync_lvol_bdev;
+	ut_sync_bdev_init(&g_sync_ns_bdev, "sync_ns", 4096, 1024);
+	ut_sync_bdev_init(&g_sync_hub_bdev, "sync_hub", 4096, UINT64_MAX);
+	ut_sync_bdev_init(&g_sync_bs512_bdev, "sync_bs512", 512, 1024);
+	ut_sync_bdev_init(&g_sync_cnt_bdev, "sync_cnt", 4096, 1025);
+	ut_remote_bdev_add(&g_sync_ns_bdev);
+	ut_remote_bdev_add(&g_sync_hub_bdev);
+	ut_remote_bdev_add(&g_sync_bs512_bdev);
+	ut_remote_bdev_add(&g_sync_cnt_bdev);
+
+	g_sync_stop_calls = 0;
+	g_sync_stop_rc = -1;
+	g_sync_stop_arg = NULL;
+	g_sync_stop_thread = NULL;
+	g_sync_stop_closes = -1;
+	return lvol;
+}
+
+static void
+ut_sync_teardown(struct spdk_lvol *lvol)
+{
+	set_thread(0);
+	CU_ASSERT(lvol->sync_pair == NULL);
+	ut_remote_bdevs_clear();
+	CU_ASSERT(g_ut_remote_channels == 0);
+	free(lvol);
+}
+
+static void
+ut_sync_stop_and_poll(struct spdk_lvol *lvol)
+{
+	int calls = g_sync_stop_calls;
+
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, NULL) == 0);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == calls + 1);
+	CU_ASSERT(lvol->sync_pair == NULL);
+}
+
+/* Start requires matching block counts in namespace mode. Hublvol mode
+ * limits the source block count to keep offsets below the data-only bit.
+ * Check the published offset and flag for each accepted geometry. */
+static void
+ut_lvol_sync_start_success(void)
+{
+	static const struct {
+		struct spdk_bdev	*remote;
+		uint32_t	lvol_id;
+		uint64_t	src_blockcnt;
+		uint64_t	off_base;
+		uint64_t	write_flag;
+	} cases[] = {
+		{ &g_sync_ns_bdev, 0, 1024, 0, 0 },
+		/* 0xFFFE is the highest map id there is */
+		{ &g_sync_hub_bdev, 0xFFFE, 1024, 0xFFFEULL << 48, SPDK_LVOL_HUB_DATA_ONLY },
+		/* a remote bdev of another size is accepted as a hublvol */
+		{ &g_sync_cnt_bdev, 7, 1024, 7ULL << 48, SPDK_LVOL_HUB_DATA_ONLY },
+		/* Largest accepted source block count in hublvol mode. */
+		{ &g_sync_hub_bdev, 1, SPDK_LVOL_HUB_DATA_ONLY - 1, 1ULL << 48, SPDK_LVOL_HUB_DATA_ONLY },
+	};
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	int i, opens, closes;
+
+	for (i = 0; i < (int)SPDK_COUNTOF(cases); i++) {
+		g_sync_lvol_bdev.blockcnt = cases[i].src_blockcnt;
+		opens = g_ut_bdev_opens;
+		closes = g_ut_bdev_closes;
+		CU_ASSERT(vbdev_lvol_sync_start(lvol, cases[i].remote->name, cases[i].lvol_id) == 0);
+		pair = lvol->sync_pair;
+		SPDK_CU_ASSERT_FATAL(pair != NULL);
+		CU_ASSERT(pair->off_base == cases[i].off_base);
+		CU_ASSERT(pair->write_flag == cases[i].write_flag);
+		CU_ASSERT(pair->map_id == cases[i].lvol_id);
+		CU_ASSERT(pair->refs == 1);
+		CU_ASSERT(pair->remote_gone == false);
+		CU_ASSERT(pair->remote_errors == 0);
+		CU_ASSERT(pair->thread == spdk_get_thread());
+		CU_ASSERT(spdk_bdev_desc_get_bdev(pair->desc) == cases[i].remote);
+		CU_ASSERT(g_ut_bdev_opens == opens + 1);
+		CU_ASSERT(g_ut_bdev_closes == closes);
+		CU_ASSERT(pair->desc->write == true);
+		/* no channel is taken before a thread's first mirrored write */
+		CU_ASSERT(g_ut_remote_channels == 0);
+		ut_sync_stop_and_poll(lvol);
+	}
+	g_sync_lvol_bdev.blockcnt = 1024;
+	ut_sync_teardown(lvol);
+}
+
+/* A refused start returns rc, leaves sync_pair as it was and leaves no new
+ * descriptor open: opened_closed is 1 for a refusal after the remote bdev was
+ * opened (it is closed again), 0 for one before. */
+static void
+ut_sync_refused(struct spdk_lvol *lvol, const char *remote, uint32_t lvol_id, int rc,
+		int opened_closed)
+{
+	struct lvol_sync_pair *before = lvol->sync_pair;
+	int opens = g_ut_bdev_opens, closes = g_ut_bdev_closes;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, remote, lvol_id) == rc);
+	CU_ASSERT(lvol->sync_pair == before);
+	CU_ASSERT(g_ut_bdev_opens == opens + opened_closed);
+	CU_ASSERT(g_ut_bdev_closes == closes + opened_closed);
+}
+
+static void
+ut_lvol_sync_start_refusals(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+
+	lvol->hublvol = true;
+	ut_sync_refused(lvol, "sync_ns", 0, -EINVAL, 0);
+	lvol->hublvol = false;
+
+	ut_sync_refused(lvol, "sync_hub", 0xFFFF, -EINVAL, 0);
+
+	g_sync_lvs.leader = false;
+	ut_sync_refused(lvol, "sync_ns", 0, -EPERM, 0);
+	g_sync_lvs.leader = true;
+
+	ut_sync_refused(lvol, "no_such_bdev", 0, -ENODEV, 0);
+
+	ut_remote_bdev_add(&g_sync_lvol_bdev);
+	ut_sync_refused(lvol, "sync_lvol", 0, -EINVAL, 1);
+
+	ut_sync_refused(lvol, "sync_bs512", 0, -EINVAL, 1);
+	ut_sync_refused(lvol, "sync_bs512", 1, -EINVAL, 1);
+	ut_sync_refused(lvol, "sync_cnt", 0, -EINVAL, 1);
+
+	g_sync_lvol_bdev.blockcnt = SPDK_LVOL_HUB_DATA_ONLY;
+	ut_sync_refused(lvol, "sync_hub", 1, -EINVAL, 1);
+	g_sync_lvol_bdev.blockcnt = 1024;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	ut_sync_refused(lvol, "sync_hub", 1, -EEXIST, 0);
+	ut_sync_refused(lvol, "sync_ns", 0, -EEXIST, 0);
+	CU_ASSERT(lvol->sync_pair == pair);
+	CU_ASSERT(spdk_bdev_desc_get_bdev(pair->desc) == &g_sync_ns_bdev);
+
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT(g_ut_remote_channels == 0);
+	ut_sync_teardown(lvol);
+}
+
+static void
+ut_lvol_sync_stop_idle(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	int closes, marker;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	SPDK_CU_ASSERT_FATAL(lvol->sync_pair != NULL);
+	closes = g_ut_bdev_closes;
+
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, &marker) == 0);
+	/* new writes take the plain path at once ... */
+	CU_ASSERT(lvol->sync_pair == NULL);
+	/* ... but the pair is finished only after the walk over the threads */
+	CU_ASSERT(g_sync_stop_calls == 0);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_sync_stop_rc == 0);
+	CU_ASSERT(g_sync_stop_arg == &marker);
+	CU_ASSERT(g_sync_stop_thread == g_ut_threads[0].thread);
+	CU_ASSERT(g_sync_stop_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_close_thread == g_ut_threads[0].thread);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+
+	/* the lvol can be mirrored again */
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_hub", 3) == 0);
+	CU_ASSERT(lvol->sync_pair != NULL);
+	ut_sync_stop_and_poll(lvol);
+
+	/* not mirrored */
+	closes = g_ut_bdev_closes;
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, NULL) == -ENOENT);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 2);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+	ut_sync_teardown(lvol);
+}
+
+static void
+ut_lvol_sync_remove_event(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	int closes;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	closes = g_ut_bdev_closes;
+
+	ut_remote_bdev_fire_remove(&g_sync_ns_bdev);
+	poll_threads();
+	CU_ASSERT(pair->remote_gone == true);
+	CU_ASSERT(lvol->sync_pair == pair);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+	CU_ASSERT(g_sync_stop_calls == 0);
+
+	/* stop is what closes it */
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+	ut_sync_teardown(lvol);
+}
+
+struct ut_json_buf {
+	char	data[512];
+	size_t	len;
+};
+
+static int
+ut_json_buf_write(void *cb_ctx, const void *data, size_t size)
+{
+	struct ut_json_buf *buf = cb_ctx;
+
+	if (size >= sizeof(buf->data) - buf->len) {
+		return -1;
+	}
+	memcpy(buf->data + buf->len, data, size);
+	buf->len += size;
+	buf->data[buf->len] = '\0';
+	return 0;
+}
+
+/* What vbdev_lvol_sync_dump_info_json adds inside an empty object, as compact JSON. */
+static const char *
+ut_sync_dump(struct spdk_lvol *lvol, struct ut_json_buf *buf)
+{
+	struct spdk_json_write_ctx *w;
+
+	buf->len = 0;
+	buf->data[0] = '\0';
+	w = spdk_json_write_begin(ut_json_buf_write, buf, 0);
+	SPDK_CU_ASSERT_FATAL(w != NULL);
+	spdk_json_write_object_begin(w);
+	vbdev_lvol_sync_dump_info_json(lvol, w);
+	spdk_json_write_object_end(w);
+	CU_ASSERT(spdk_json_write_end(w) == 0);
+	return buf->data;
+}
+
+static void
+ut_lvol_sync_dump_info_json(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct ut_json_buf buf;
+
+	/* not mirrored: no object */
+	CU_ASSERT_STRING_EQUAL(ut_sync_dump(lvol, &buf), "{}");
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	CU_ASSERT_STRING_EQUAL(ut_sync_dump(lvol, &buf),
+			       "{\"sync_replication\":{\"mode\":\"namespace\",\"remote_bdev\":\"sync_ns\","
+			       "\"lvol_id\":0,\"remote_gone\":false,\"remote_errors\":0}}");
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT_STRING_EQUAL(ut_sync_dump(lvol, &buf), "{}");
+
+	/* the status fields follow the pair */
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_hub", 7) == 0);
+	SPDK_CU_ASSERT_FATAL(lvol->sync_pair != NULL);
+	ut_remote_bdev_fire_remove(&g_sync_hub_bdev);
+	lvol->sync_pair->remote_errors = 3;
+	CU_ASSERT_STRING_EQUAL(ut_sync_dump(lvol, &buf),
+			       "{\"sync_replication\":{\"mode\":\"hublvol\",\"remote_bdev\":\"sync_hub\","
+			       "\"lvol_id\":7,\"remote_gone\":true,\"remote_errors\":3}}");
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT_STRING_EQUAL(ut_sync_dump(lvol, &buf), "{}");
+	ut_sync_teardown(lvol);
+}
+
+/* Give the slot of the current thread a channel and n writes in flight, as the
+ * write path does on a thread's first mirrored write. */
+static struct lvol_sync_slot *
+ut_sync_fill_slot(struct lvol_sync_pair *pair, uint32_t inflight)
+{
+	struct lvol_sync_slot *slot = &pair->slots[spdk_thread_get_id(spdk_get_thread())];
+
+	slot->remote_ch = spdk_bdev_get_io_channel(pair->desc);
+	SPDK_CU_ASSERT_FATAL(slot->remote_ch != NULL);
+	__atomic_add_fetch(&pair->refs, 1, __ATOMIC_ACQ_REL);
+	slot->inflight = inflight;
+	return slot;
+}
+
+/* stop with writes in flight: the walk puts the channel of an idle thread, the
+ * last write of a busy one puts its channel, and the remote bdev is closed (and
+ * cb_fn called) on the thread that opened it, after the last of them. */
+static void
+ut_lvol_sync_stop_slot_drain(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct lvol_sync_slot *busy, *idle;
+	int closes;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	closes = g_ut_bdev_closes;
+
+	set_thread(1);
+	busy = ut_sync_fill_slot(pair, 2);
+	/* letting a slot go before stop keeps its channel */
+	lvol_sync_slot_put(pair, busy);
+	CU_ASSERT(busy->inflight == 1);
+	CU_ASSERT(busy->remote_ch != NULL);
+	set_thread(2);
+	idle = ut_sync_fill_slot(pair, 0);
+	poll_threads();
+	CU_ASSERT(g_ut_remote_channels == 2);
+	CU_ASSERT(pair->refs == 3);
+
+	set_thread(0);
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, NULL) == 0);
+	poll_threads();
+	CU_ASSERT(busy->released == true);
+	CU_ASSERT(idle->released == true);
+	CU_ASSERT(idle->remote_ch == NULL);
+	CU_ASSERT(busy->remote_ch != NULL);
+	CU_ASSERT(g_ut_remote_channels == 1);
+	CU_ASSERT(pair->refs == 1);
+	CU_ASSERT(g_sync_stop_calls == 0);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+
+	/* the busy thread's last write: the pair's last reference, dropped off its
+	 * thread, so the finish is a message to thread 0 */
+	set_thread(1);
+	lvol_sync_slot_put(pair, busy);
+	CU_ASSERT(g_sync_stop_calls == 0);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_sync_stop_thread == g_ut_threads[0].thread);
+	CU_ASSERT(g_sync_stop_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_close_thread == g_ut_threads[0].thread);
+	CU_ASSERT(g_ut_remote_channels == 0);
+	ut_sync_teardown(lvol);
+}
+
+/* --- synchronous replication: the write path ------------------------------ */
+
+/* Reset shared fakes so each test controls its own callback ordering and call counts. */
+static void
+ut_sync_io_fakes_reset(void)
+{
+	memset(&g_ut_rio, 0, sizeof(g_ut_rio));
+	g_ut_rio_rc = 0;
+	g_ut_rio_inline = false;
+	g_ut_rio_inline_success = true;
+	g_ut_blob_writev_calls = 0;
+	g_ut_blob_wz_calls = 0;
+	g_ut_blob_unmap_calls = 0;
+	g_ut_blob_readv_calls = 0;
+	g_ut_blob_rc = 0;
+	g_ut_blob_keep = false;
+	g_ut_blob_cb = NULL;
+	g_ut_blob_cb_arg = NULL;
+	memset(&g_ut_blob_expect, 0, sizeof(g_ut_blob_expect));
+	memset(&g_ut_alloc, 0, sizeof(g_ut_alloc));
+	g_ut_get_buf_inline = false;
+	g_ut_remote_ch_null = false;
+	g_ut_io_completes = 0;
+	g_lvs_queued_failed_io_calls = 0;
+	g_ch = NULL;
+}
+
+/* the payload of the sync tests' writes, and the lvol's channel they run on */
+static uint8_t g_sync_buf[8 * 4096];
+static struct iovec g_sync_iov = { .iov_base = g_sync_buf, .iov_len = sizeof(g_sync_buf) };
+#define UT_SYNC_LOCAL_CH ((struct spdk_io_channel *)0x10)
+
+/* A bdev_io of the source lvol's bdev. The blob fakes compare their channel with
+ * g_ch and their offset, length and iov with g_io, so it becomes g_io; all IOs of
+ * a test use the same range and payload. */
+static struct spdk_bdev_io *
+ut_sync_io_alloc(void)
+{
+	struct spdk_bdev_io *io = calloc(1, sizeof(*io) + vbdev_lvs_get_ctx_size());
+
+	SPDK_CU_ASSERT_FATAL(io != NULL);
+	io->bdev = &g_sync_lvol_bdev;
+	io->u.bdev.offset_blocks = 100;
+	io->u.bdev.num_blocks = 8;
+	io->u.bdev.iovs = &g_sync_iov;
+	io->u.bdev.iovcnt = 1;
+	g_io = io;
+	g_ch = UT_SYNC_LOCAL_CH;
+	return io;
+}
+
+/* Through the real dispatch, so current_io_t is counted as in production. */
+static void
+ut_sync_submit(struct spdk_bdev_io *io, uint8_t type)
+{
+	io->type = type;
+	io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
+	vbdev_lvol_submit_request(g_ch, io);
+}
+
+static void
+ut_sync_expect_pending(struct spdk_bdev_io *io, int completes)
+{
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_PENDING);
+	CU_ASSERT(g_ut_io_completes == completes);
+}
+
+static void
+ut_sync_expect_done(struct spdk_bdev_io *io, int completes, enum spdk_bdev_io_status status)
+{
+	CU_ASSERT(io->internal.status == status);
+	CU_ASSERT(g_ut_io_completes == completes + 1);
+}
+
+/* After an IO is done: the lvstore's IO count and the slot's in-flight count
+ * are back where they started (slot NULL: a thread without one). */
+static void
+ut_sync_expect_settled(uint64_t io_t, struct lvol_sync_slot *slot)
+{
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	if (slot != NULL) {
+		CU_ASSERT(slot->inflight == 0);
+	}
+}
+
+struct ut_sync_counts {
+	int	lw, lwz, lu, lr;	/* local: blob writev_ext, write_zeroes, unmap, readv_ext */
+	int	rw, rwz, ru, rr;	/* remote: bdev writev, write_zeroes, unmap, readv */
+};
+
+static void
+ut_sync_counts_get(struct ut_sync_counts *c)
+{
+	c->lw = g_ut_blob_writev_calls;
+	c->lwz = g_ut_blob_wz_calls;
+	c->lu = g_ut_blob_unmap_calls;
+	c->lr = g_ut_blob_readv_calls;
+	c->rw = g_ut_rio.writev_calls;
+	c->rwz = g_ut_rio.wz_calls;
+	c->ru = g_ut_rio.unmap_calls;
+	c->rr = g_ut_rio.readv_calls;
+}
+
+/* Since b: `local` calls of type's blob fake, `remote` of its bdev fake, and no
+ * call of any other. */
+static void
+ut_sync_counts_expect(const struct ut_sync_counts *b, uint8_t type, int local, int remote)
+{
+	struct ut_sync_counts a;
+
+	ut_sync_counts_get(&a);
+	CU_ASSERT(a.lw == b->lw + (type == SPDK_BDEV_IO_TYPE_WRITE ? local : 0));
+	CU_ASSERT(a.lwz == b->lwz + (type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES ? local : 0));
+	CU_ASSERT(a.lu == b->lu + (type == SPDK_BDEV_IO_TYPE_UNMAP ? local : 0));
+	CU_ASSERT(a.lr == b->lr + (type == SPDK_BDEV_IO_TYPE_READ ? local : 0));
+	CU_ASSERT(a.rw == b->rw + (type == SPDK_BDEV_IO_TYPE_WRITE ? remote : 0));
+	CU_ASSERT(a.rwz == b->rwz + (type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES ? remote : 0));
+	CU_ASSERT(a.ru == b->ru + (type == SPDK_BDEV_IO_TYPE_UNMAP ? remote : 0));
+	CU_ASSERT(a.rr == b->rr + (type == SPDK_BDEV_IO_TYPE_READ ? remote : 0));
+}
+
+static struct lvol_sync_slot *
+ut_sync_this_slot(struct lvol_sync_pair *pair)
+{
+	return &pair->slots[spdk_thread_get_id(spdk_get_thread())];
+}
+
+/* W, WZ and UNMAP reach both legs and complete once, when both did, in either
+ * order; READ and an lvol that is not mirrored stay local; a thread takes the
+ * remote channel once and keeps it. */
+static void
+ut_lvol_sync_write_success(void)
+{
+	static const uint8_t types[] = {
+		SPDK_BDEV_IO_TYPE_WRITE, SPDK_BDEV_IO_TYPE_WRITE_ZEROES, SPDK_BDEV_IO_TYPE_UNMAP
+	};
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct lvol_sync_slot *slot;
+	struct spdk_io_channel *ch0;
+	struct ut_sync_counts b;
+	struct spdk_bdev_io *io;
+	uint64_t io_t;
+	int i, c, ch_calls;
+
+	lvol->leader = true;
+	ut_sync_io_fakes_reset();
+	io = ut_sync_io_alloc();
+
+	/* not mirrored: the blob only */
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_WRITE, 1, 0);
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	slot = ut_sync_this_slot(pair);
+	io_t = g_sync_lvs.current_io_t;
+	ch_calls = g_ut_remote_get_ch_calls;
+
+	for (i = 0; i < (int)SPDK_COUNTOF(types); i++) {
+		/* local first: the blob completes inline, the remote leg later */
+		ut_sync_counts_get(&b);
+		c = g_ut_io_completes;
+		ut_sync_submit(io, types[i]);
+		ut_sync_counts_expect(&b, types[i], 1, 1);
+		CU_ASSERT(g_ut_rio.desc == pair->desc);
+		CU_ASSERT(g_ut_rio.ch == slot->remote_ch);
+		CU_ASSERT(g_ut_rio.ch != NULL);
+		CU_ASSERT(g_ut_rio.ch != UT_SYNC_LOCAL_CH);
+		CU_ASSERT(g_ut_rio.offset == 100);
+		CU_ASSERT(g_ut_rio.num_blocks == 8);
+		if (types[i] == SPDK_BDEV_IO_TYPE_WRITE) {
+			CU_ASSERT(g_ut_rio.iov == &g_sync_iov);
+			CU_ASSERT(g_ut_rio.iovcnt == 1);
+		}
+		CU_ASSERT(slot->inflight == 1);
+		ut_sync_expect_pending(io, c);
+		ut_rio_complete(true);
+		ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+		ut_sync_expect_settled(io_t, slot);
+
+		/* remote first: the remote leg completes inline, the blob later */
+		g_ut_rio_inline = true;
+		g_ut_blob_keep = true;
+		ut_sync_counts_get(&b);
+		c = g_ut_io_completes;
+		ut_sync_submit(io, types[i]);
+		ut_sync_counts_expect(&b, types[i], 1, 1);
+		ut_sync_expect_pending(io, c);
+		ut_blob_complete(0);
+		ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+		ut_sync_expect_settled(io_t, slot);
+
+		/* both inline: done before the submit returns */
+		g_ut_blob_keep = false;
+		c = g_ut_io_completes;
+		ut_sync_submit(io, types[i]);
+		ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+		ut_sync_expect_settled(io_t, slot);
+		g_ut_rio_inline = false;
+	}
+	CU_ASSERT(slot->inflight == 0);
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	CU_ASSERT(pair->remote_errors == 0);
+	/* one channel for all of this thread's writes */
+	CU_ASSERT(g_ut_remote_get_ch_calls == ch_calls + 1);
+	ch0 = slot->remote_ch;
+
+	/* a READ stays local */
+	g_ut_get_buf_inline = true;
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_READ);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_READ, 1, 0);
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	g_ut_get_buf_inline = false;
+
+	/* another thread takes a channel of its own */
+	set_thread(1);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	CU_ASSERT(g_ut_rio.ch == ut_sync_this_slot(pair)->remote_ch);
+	CU_ASSERT(g_ut_rio.ch != NULL);
+	CU_ASSERT(g_ut_rio.ch != ch0);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_ut_remote_get_ch_calls == ch_calls + 2);
+	poll_threads();
+	CU_ASSERT(g_ut_remote_channels == 2);
+
+	set_thread(0);
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT(g_ut_remote_channels == 0);
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	free(io);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+	ut_sync_teardown(lvol);
+}
+
+/* A remote failure fails the host IO without the leader-loss handling and is
+ * counted; a local failure is handled as without a mirror; a remote leg that
+ * cannot be sent fails the IO before the blob is touched. */
+static void
+ut_lvol_sync_write_failures(void)
+{
+	static const int submit_rcs[] = { -EIO, -ENOMEM };
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct lvol_sync_slot *slot0, *slot1;
+	struct ut_sync_counts b;
+	struct spdk_bdev_io *io;
+	uint64_t io_t;
+	uint32_t refs;
+	int i, c, ch_calls;
+
+	lvol->leader = true;
+	ut_sync_io_fakes_reset();
+	io = ut_sync_io_alloc();
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	slot0 = ut_sync_this_slot(pair);
+	io_t = g_sync_lvs.current_io_t;
+
+	/* the remote leg fails, the local one succeeds */
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_pending(io, c);
+	ut_rio_complete(false);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, slot0);
+	CU_ASSERT(pair->remote_errors == 1);
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 0);
+
+	/* the same context succeeds next: nothing of the failure is left in it */
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_sync_expect_settled(io_t, slot0);
+	CU_ASSERT(pair->remote_errors == 1);
+
+	/* a local failure takes lvol_op_comp's error path, whatever the remote did */
+	g_ut_blob_rc = -EIO;
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE_ZEROES);
+	ut_sync_expect_pending(io, c);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, slot0);
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 1);
+	CU_ASSERT(pair->remote_errors == 1);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_UNMAP);
+	ut_sync_expect_pending(io, c);
+	ut_rio_complete(false);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, slot0);
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 2);
+	CU_ASSERT(pair->remote_errors == 1);
+	g_ut_blob_rc = 0;
+
+	/* the remote submit fails: -ENOMEM too is a plain failure, nothing is parked */
+	for (i = 0; i < (int)SPDK_COUNTOF(submit_rcs); i++) {
+		g_ut_rio_rc = submit_rcs[i];
+		ut_sync_counts_get(&b);
+		c = g_ut_io_completes;
+		ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+		ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+		ut_sync_expect_settled(io_t, slot0);
+		ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_WRITE, 0, 1);
+		CU_ASSERT(pair->remote_errors == (uint64_t)(2 + i));
+	}
+	g_ut_rio_rc = 0;
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 2);
+
+	/* a thread beyond the slot limit (UT thread 3, id 4) */
+	set_thread(3);
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, NULL);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_WRITE, 0, 0);
+	CU_ASSERT(pair->remote_errors == 4);
+
+	/* no channel for the thread: nothing is cached, its next write tries again */
+	set_thread(1);
+	slot1 = ut_sync_this_slot(pair);
+	refs = pair->refs;
+	ch_calls = g_ut_remote_get_ch_calls;
+	g_ut_remote_ch_null = true;
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, slot1);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_WRITE, 0, 0);
+	CU_ASSERT(pair->remote_errors == 5);
+	CU_ASSERT(slot1->remote_ch == NULL);
+	CU_ASSERT(pair->refs == refs);
+	g_ut_remote_ch_null = false;
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_sync_expect_settled(io_t, slot1);
+	CU_ASSERT(g_ut_remote_get_ch_calls == ch_calls + 2);
+	CU_ASSERT(slot1->remote_ch != NULL);
+	CU_ASSERT(pair->refs == refs + 1);
+	CU_ASSERT(pair->remote_errors == 5);
+
+	/* the remote bdev was removed */
+	set_thread(0);
+	ut_remote_bdev_fire_remove(&g_sync_ns_bdev);
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_UNMAP);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	ut_sync_expect_settled(io_t, slot0);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_UNMAP, 0, 0);
+	CU_ASSERT(pair->remote_errors == 6);
+
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 2);
+	ut_sync_stop_and_poll(lvol);
+	CU_ASSERT(g_ut_remote_channels == 0);
+	free(io);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+	ut_sync_teardown(lvol);
+}
+
+/* stop with mirrored writes in flight: it answers only after the last of them,
+ * writes submitted meanwhile stay local, and each thread's channel is put by the
+ * walk when idle or by its last write. */
+static void
+ut_lvol_sync_stop_under_io(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct lvol_sync_slot *slot0, *slot1, *slot2;
+	struct ut_sync_counts b;
+	struct spdk_bdev_io *io, *io2;
+	uint64_t io_t;
+	int c, closes;
+
+	lvol->leader = true;
+	ut_sync_io_fakes_reset();
+	io2 = ut_sync_io_alloc();
+	io = ut_sync_io_alloc();
+	io_t = g_sync_lvs.current_io_t;
+
+	/* one write outstanding on the thread stop runs on */
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	slot0 = ut_sync_this_slot(pair);
+	closes = g_ut_bdev_closes;
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_pending(io, c);
+
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, NULL) == 0);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 0);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+	CU_ASSERT(slot0->released == true);
+	CU_ASSERT(slot0->remote_ch != NULL);
+	CU_ASSERT(g_ut_remote_channels == 1);
+
+	/* a write meanwhile takes the plain path */
+	g_io = io2;
+	ut_sync_counts_get(&b);
+	c = g_ut_io_completes;
+	ut_sync_submit(io2, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_done(io2, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_sync_counts_expect(&b, SPDK_BDEV_IO_TYPE_WRITE, 1, 0);
+	CU_ASSERT(io->internal.status == SPDK_BDEV_IO_STATUS_PENDING);
+
+	/* the outstanding remote leg completes: on the owner thread the last
+	 * reference finishes the pair (and frees it) inline */
+	g_io = io;
+	c = g_ut_io_completes;
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_sync_stop_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+	poll_threads();
+	CU_ASSERT(g_ut_remote_channels == 0);
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+
+	/* two threads: thread 1 idle with a channel, thread 2 with a write out */
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	closes = g_ut_bdev_closes;
+	set_thread(1);
+	slot1 = ut_sync_this_slot(pair);
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	set_thread(2);
+	slot2 = ut_sync_this_slot(pair);
+	g_io = io2;
+	c = g_ut_io_completes;
+	ut_sync_submit(io2, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_pending(io2, c);
+	poll_threads();
+	CU_ASSERT(g_ut_remote_channels == 2);
+
+	set_thread(0);
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_done, NULL) == 0);
+	poll_threads();
+	CU_ASSERT(slot1->remote_ch == NULL);
+	CU_ASSERT(slot2->remote_ch != NULL);
+	CU_ASSERT(g_ut_remote_channels == 1);
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+
+	/* thread 2's last write: off the owner thread, the finish is a message */
+	set_thread(2);
+	ut_rio_complete(true);
+	ut_sync_expect_done(io2, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(slot2->remote_ch == NULL);
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_ut_bdev_closes == closes);
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 2);
+	CU_ASSERT(g_sync_stop_thread == g_ut_threads[0].thread);
+	CU_ASSERT(g_ut_bdev_closes == closes + 1);
+	CU_ASSERT(g_ut_bdev_close_thread == g_ut_threads[0].thread);
+	CU_ASSERT(g_ut_remote_channels == 0);
+
+	set_thread(0);
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	free(io);
+	free(io2);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+	ut_sync_teardown(lvol);
+}
+
+/* What the stop callback saw of the last write; the pair is its cb_arg and is
+ * freed right after the callback returns. */
+static struct spdk_bdev_io *g_sync_check_io;
+static enum spdk_bdev_io_status g_sync_check_status;
+static int g_sync_check_completes;
+static uint64_t g_sync_check_errors;
+static bool g_sync_check_ch_put;
+
+static void
+ut_sync_stop_check_io(void *cb_arg, int rc)
+{
+	struct lvol_sync_pair *pair = cb_arg;
+
+	ut_sync_stop_done(cb_arg, rc);
+	g_sync_check_status = g_sync_check_io->internal.status;
+	g_sync_check_completes = g_ut_io_completes;
+	g_sync_check_errors = pair->remote_errors;
+	g_sync_check_ch_put = ut_sync_this_slot(pair)->remote_ch == NULL;
+}
+
+/* The last write of a stopped pair fails remotely on the owner thread: letting
+ * its slot go finishes the pair inline, after the host IO was completed and the
+ * failure counted (the order lvol_sync_leg_done keeps). */
+static void
+ut_lvol_sync_last_write_fails_after_stop(void)
+{
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct spdk_bdev_io *io;
+	uint64_t io_t;
+	int c;
+
+	lvol->leader = true;
+	ut_sync_io_fakes_reset();
+	io = ut_sync_io_alloc();
+	io_t = g_sync_lvs.current_io_t;
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_ns", 0) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+
+	c = g_ut_io_completes;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+	ut_sync_expect_pending(io, c);
+	g_sync_check_io = io;
+	g_sync_check_status = SPDK_BDEV_IO_STATUS_PENDING;
+	g_sync_check_completes = -1;
+	g_sync_check_errors = 0;
+	g_sync_check_ch_put = false;
+	CU_ASSERT(vbdev_lvol_sync_stop(lvol, ut_sync_stop_check_io, pair) == 0);
+	poll_threads();
+	/* the pair must still be alive: the kept callback leads to it */
+	SPDK_CU_ASSERT_FATAL(g_sync_stop_calls == 0);
+
+	ut_rio_complete(false);
+	/* no poll: the stop callback ran inside the remote completion */
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_sync_check_status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(g_sync_check_completes == c + 1);
+	CU_ASSERT(g_sync_check_errors == 1);
+	CU_ASSERT(g_sync_check_ch_put == true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(g_lvs_queued_failed_io_calls == 0);
+
+	poll_threads();
+	CU_ASSERT(g_sync_stop_calls == 1);
+	CU_ASSERT(g_ut_remote_channels == 0);
+	CU_ASSERT(g_sync_lvs.current_io_t == io_t);
+	free(io);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+	ut_sync_teardown(lvol);
+}
+
+/* --- synchronous replication: hublvol mode ------------------------------- */
+
+/* In hublvol mode the remote offset carries the target's map id in bits 48..63;
+ * a write also carries the data-only bit, write-zeroes and unmap do not (their
+ * receivers would take it for part of the offset). The local leg keeps the
+ * source's offset. */
+static void
+ut_lvol_sync_hublvol_offsets(void)
+{
+	static const uint8_t types[] = {
+		SPDK_BDEV_IO_TYPE_WRITE, SPDK_BDEV_IO_TYPE_WRITE_ZEROES, SPDK_BDEV_IO_TYPE_UNMAP
+	};
+	const uint64_t base = 0x1234ULL << 48;
+	struct spdk_lvol *lvol = ut_sync_setup();
+	struct lvol_sync_pair *pair;
+	struct ut_sync_counts b;
+	struct spdk_bdev_io *io;
+	uint64_t io_t;
+	int i, c;
+
+	lvol->leader = true;
+	ut_sync_io_fakes_reset();
+	io = ut_sync_io_alloc();
+	/* fixed, so a local leg sent at an encoded offset cannot pass */
+	g_ut_blob_expect.set = true;
+	g_ut_blob_expect.blob = NULL;
+	g_ut_blob_expect.channel = UT_SYNC_LOCAL_CH;
+	g_ut_blob_expect.offset = 100;
+
+	CU_ASSERT(vbdev_lvol_sync_start(lvol, "sync_hub", 0x1234) == 0);
+	pair = lvol->sync_pair;
+	SPDK_CU_ASSERT_FATAL(pair != NULL);
+	io_t = g_sync_lvs.current_io_t;
+	g_ut_rio_inline = true;
+
+	for (i = 0; i < (int)SPDK_COUNTOF(types); i++) {
+		ut_sync_counts_get(&b);
+		c = g_ut_io_completes;
+		ut_sync_submit(io, types[i]);
+		ut_sync_counts_expect(&b, types[i], 1, 1);
+		CU_ASSERT(g_ut_rio.desc == pair->desc);
+		if (types[i] == SPDK_BDEV_IO_TYPE_WRITE) {
+			CU_ASSERT(g_ut_rio.offset == (base | SPDK_LVOL_HUB_DATA_ONLY | 100));
+		} else {
+			CU_ASSERT(g_ut_rio.offset == (base | 100));
+		}
+		CU_ASSERT(g_ut_rio.num_blocks == 8);
+		CU_ASSERT(io->u.bdev.offset_blocks == 100);
+		ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+		ut_sync_expect_settled(io_t, ut_sync_this_slot(pair));
+	}
+	CU_ASSERT(pair->remote_errors == 0);
+
+	ut_sync_stop_and_poll(lvol);
+	free(io);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+	ut_sync_teardown(lvol);
+}
+
+/* The receiver: a leader lvstore with a hublvol and the lvol of map id 3 it
+ * serves, which has a blob of its own (the tests' other lvols have none). */
+#define UT_HUBRX_MAP_ID	3ULL
+#define UT_HUBRX_BLOB	((struct spdk_blob *)0x1)
+
+static struct {
+	struct spdk_lvol_store	lvs;
+	struct spdk_lvol	hub;
+	struct spdk_lvol	target;
+	struct spdk_bdev	hub_bdev;
+} g_hubrx;
+
+/* A write of num_blocks on the hublvol's bdev; the blob fakes expect the
+ * target's blob on the hub IO's channel. */
+static struct spdk_bdev_io *
+ut_hubrx_setup(uint64_t num_blocks, struct iovec *iov)
+{
+	struct spdk_bdev_io *io;
+
+	set_thread(0);
+	memset(&g_hubrx, 0, sizeof(g_hubrx));
+	g_hubrx.lvs.leader = true;
+	g_hubrx.lvs.node_role = NODE_PRIMARY;
+	g_hubrx.hub.lvol_store = &g_hubrx.lvs;
+	g_hubrx.hub.hublvol = true;
+	g_hubrx.hub.leader = true;
+	g_hubrx.hub.bdev = &g_hubrx.hub_bdev;
+	g_hubrx.target.lvol_store = &g_hubrx.lvs;
+	g_hubrx.target.leader = true;
+	g_hubrx.target.blob = UT_HUBRX_BLOB;
+	g_hubrx.target.blob_id = 9;
+	g_hubrx.target.map_id = UT_HUBRX_MAP_ID;
+	g_hubrx.lvs.lvol_map.lvol[UT_HUBRX_MAP_ID] = &g_hubrx.target;
+	ut_sync_bdev_init(&g_hubrx.hub_bdev, "hubrx_hub", 4096, UINT64_MAX);
+	g_hubrx.hub_bdev.ctxt = &g_hubrx.hub;
+
+	ut_sync_io_fakes_reset();
+	io = calloc(1, sizeof(*io) + vbdev_lvs_get_ctx_size());
+	SPDK_CU_ASSERT_FATAL(io != NULL);
+	io->bdev = &g_hubrx.hub_bdev;
+	io->u.bdev.num_blocks = num_blocks;
+	io->u.bdev.iovs = iov;
+	io->u.bdev.iovcnt = 1;
+	g_io = io;
+	g_ch = UT_SYNC_LOCAL_CH;
+	g_ut_blob_expect.set = true;
+	g_ut_blob_expect.blob = UT_HUBRX_BLOB;
+	g_ut_blob_expect.channel = UT_SYNC_LOCAL_CH;
+	return io;
+}
+
+/* A write to the target lvol at offset (the low 48 bits, as the source sends
+ * them), through the real dispatch. */
+static void
+ut_hubrx_submit(struct spdk_bdev_io *io, uint64_t offset)
+{
+	io->u.bdev.offset_blocks = (UT_HUBRX_MAP_ID << 48) | offset;
+	ut_sync_submit(io, SPDK_BDEV_IO_TYPE_WRITE);
+}
+
+static void
+ut_hubrx_teardown(struct spdk_bdev_io *io)
+{
+	free(io);
+	g_io = NULL;
+	ut_sync_io_fakes_reset();
+}
+
+/* Flagged and ordinary writes both use the decoded blob offset. A blob
+ * failure on a flagged write takes the receiver's ordinary error path. */
+static void
+ut_lvol_hub_data_only_write(void)
+{
+	struct spdk_bdev_io *io = ut_hubrx_setup(8, &g_sync_iov);
+	int c, w, q;
+
+	g_ut_blob_expect.offset = 100;
+
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, SPDK_LVOL_HUB_DATA_ONLY | 100);
+	CU_ASSERT(g_ut_blob_writev_calls == w + 1);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, 100);
+	CU_ASSERT(g_ut_blob_writev_calls == w + 1);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	g_ut_blob_rc = -EIO;
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	q = g_lvs_queued_failed_io_calls;
+	ut_hubrx_submit(io, SPDK_LVOL_HUB_DATA_ONLY | 100);
+	CU_ASSERT(g_ut_blob_writev_calls == w + 1);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(g_lvs_queued_failed_io_calls == q + 1);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	ut_hubrx_teardown(io);
+}
+
+/* A 32 KiB write at offset 0 whose payload is a valid transfer command: written
+ * as data with the data-only bit, executed as the command without it. */
+static void
+ut_lvol_hub_data_only_xfer_cmd(void)
+{
+	struct spdk_lvol_xfer_cmd_hdr *cmd = calloc(1, SPDK_LVOL_XFER_CMD_SIZE);
+	struct iovec iov = { .iov_base = cmd, .iov_len = SPDK_LVOL_XFER_CMD_SIZE };
+	struct spdk_bdev_io *io;
+	int c, w;
+
+	SPDK_CU_ASSERT_FATAL(cmd != NULL);
+	cmd->magic = SPDK_LVOL_XFER_CMD_MAGIC;
+	snprintf(cmd->name, sizeof(cmd->name), "%s", SPDK_LVOL_XFER_CMD_NAME);
+	cmd->version = SPDK_LVOL_XFER_CMD_VERSION;
+	cmd->type = SPDK_LVOL_XFER_CMD_ALLOC_CLUSTERS;
+	cmd->count = 1;
+	cmd->entries[0] = 5;
+	io = ut_hubrx_setup(SPDK_LVOL_XFER_CMD_BLOCKS, &iov);
+	g_ut_blob_expect.offset = 0;
+	/* also for the flagged write: if it is taken for a command, the test fails
+	 * on the counts below instead of sending a message to a NULL thread */
+	MOCK_SET(spdk_bs_get_md_thread, g_ut_threads[1].thread);
+
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, SPDK_LVOL_HUB_DATA_ONLY);
+	poll_threads();
+	CU_ASSERT(g_ut_alloc.calls == 0);
+	CU_ASSERT(g_ut_blob_writev_calls == w + 1);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, 0);
+	poll_threads();
+	CU_ASSERT(g_ut_alloc.calls == 1);
+	CU_ASSERT(g_ut_alloc.blob == UT_HUBRX_BLOB);
+	CU_ASSERT(g_ut_alloc.count == 1);
+	CU_ASSERT(g_ut_alloc.first == 5);
+	CU_ASSERT(g_ut_blob_writev_calls == w);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	MOCK_CLEAR_P(spdk_bs_get_md_thread);
+	ut_hubrx_teardown(io);
+	free(cmd);
+}
+
+/* A one-block write at offset 0 carrying the migration-completed signal to an
+ * lvol being migrated: written as data with the data-only bit, taken as the
+ * signal without it. */
+static void
+ut_lvol_hub_data_only_migration(void)
+{
+	char *sig = calloc(1, 4096);
+	struct iovec iov = { .iov_base = sig, .iov_len = 4096 };
+	struct spdk_bdev_io *io;
+	int c, w;
+
+	SPDK_CU_ASSERT_FATAL(sig != NULL);
+	snprintf(sig, 4096, "transfer_task_completed:none");
+	io = ut_hubrx_setup(1, &iov);
+	g_ut_blob_expect.offset = 0;
+	MOCK_SET(spdk_bs_get_md_thread, g_ut_threads[1].thread);
+
+	g_hubrx.target.migration_flag = true;
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, SPDK_LVOL_HUB_DATA_ONLY);
+	poll_threads();
+	CU_ASSERT(g_ut_blob_writev_calls == w + 1);
+	CU_ASSERT(g_hubrx.target.migration_flag == true);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	g_hubrx.target.migration_flag = true;
+	c = g_ut_io_completes;
+	w = g_ut_blob_writev_calls;
+	ut_hubrx_submit(io, 0);
+	poll_threads();
+	CU_ASSERT(g_ut_blob_writev_calls == w);
+	CU_ASSERT(g_hubrx.target.migration_flag == false);
+	ut_sync_expect_done(io, c, SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(g_hubrx.lvs.current_io_t == 0);
+
+	MOCK_CLEAR_P(spdk_bs_get_md_thread);
+	ut_hubrx_teardown(io);
+	free(sig);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4297,8 +5816,22 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_esnap_clone_bad_args);
 	CU_ADD_TEST(suite, ut_lvol_shallow_copy);
 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
+	CU_ADD_TEST(suite, ut_lvol_sync_start_success);
+	CU_ADD_TEST(suite, ut_lvol_sync_start_refusals);
+	CU_ADD_TEST(suite, ut_lvol_sync_stop_idle);
+	CU_ADD_TEST(suite, ut_lvol_sync_remove_event);
+	CU_ADD_TEST(suite, ut_lvol_sync_dump_info_json);
+	CU_ADD_TEST(suite, ut_lvol_sync_stop_slot_drain);
+	CU_ADD_TEST(suite, ut_lvol_sync_write_success);
+	CU_ADD_TEST(suite, ut_lvol_sync_write_failures);
+	CU_ADD_TEST(suite, ut_lvol_sync_stop_under_io);
+	CU_ADD_TEST(suite, ut_lvol_sync_last_write_fails_after_stop);
+	CU_ADD_TEST(suite, ut_lvol_sync_hublvol_offsets);
+	CU_ADD_TEST(suite, ut_lvol_hub_data_only_write);
+	CU_ADD_TEST(suite, ut_lvol_hub_data_only_xfer_cmd);
+	CU_ADD_TEST(suite, ut_lvol_hub_data_only_migration);
 
-	allocate_threads(1);
+	allocate_threads(5);
 	set_thread(0);
 
 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

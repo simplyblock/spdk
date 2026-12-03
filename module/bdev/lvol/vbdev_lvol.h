@@ -318,4 +318,30 @@ again when it exits the lvolstore so that no internal lvolstore operation sees t
 */
 void vbdev_lvol_set_io_priority_class(struct spdk_lvol* lvol);
 
+/*
+ * This harness measures write mirroring. Writes, write-zeroes and unmaps
+ * submitted directly to the source lvol on its leader go to the local blob
+ * and the remote bdev.
+ * After successful remote submission, host completion waits for both legs.
+ *
+ * Call stop on the same SPDK thread that called start for the lvol (the RPC
+ * thread). The stop callback runs on that thread.
+ */
+
+/*
+ * Start mirroring the lvol to the bdev named remote_bdev. lvol_id 0: namespace
+ * mode, the remote bdev is the target lvol itself and must have the lvol's size.
+ * lvol_id 1..0xFFFE: hublvol mode, the remote bdev is the target lvstore's
+ * hublvol and lvol_id the target lvol's map id. Synchronous: -EINVAL, -EPERM
+ * (lvstore not leader), -EEXIST (already mirrored), -ENOMEM, -ENODEV.
+ */
+int vbdev_lvol_sync_start(struct spdk_lvol *lvol, const char *remote_bdev, uint32_t lvol_id);
+
+/*
+ * Stop mirroring the lvol: new writes stay local at once. Calls cb_fn once every
+ * mirrored write has completed and the remote bdev is closed. -ENOENT when the
+ * lvol is not mirrored (cb_fn is then not called).
+ */
+int vbdev_lvol_sync_stop(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg);
+
 #endif /* SPDK_VBDEV_LVOL_H */
